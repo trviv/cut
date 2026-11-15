@@ -56,6 +56,11 @@ private:
 /// `matrix` is Float16 [dim, vocab] or Int8 [dim, vocab]; for Int8 `scales`
 /// carries one fp16 scale per 32 rows at [dim/32, vocab]. For the Float16 form
 /// `scales` is unused and the caller may pass the matrix again as a dummy.
+///
+/// An Int8 matrix may instead be row-major [vocab, dim] with scales
+/// [vocab, dim/32] (the GGUF-native Q8_0 layout a row-major LM head keeps);
+/// the scales shape tells the two apart, as it does for the Q8 matmul. Then
+/// the embedding of token t is row t, read contiguously.
 class EmbeddingColOpNode : public OpNode {
 public:
   EmbeddingColOpNode(TensorStore &store,
@@ -75,8 +80,12 @@ public:
 private:
   uint32_t embDim_ = 0;
   uint32_t numIndices_ = 0;
-  uint32_t vocabStride_ = 0;
-  uint32_t scaleStride_ = 0;
+  // Element (d, t) lives at d * elemStrideD_ + t * elemStrideT_, and its
+  // scale at (d / 32) * scaleStrideD_ + t * scaleStrideT_.
+  uint32_t elemStrideD_ = 0;
+  uint32_t elemStrideT_ = 0;
+  uint32_t scaleStrideD_ = 0;
+  uint32_t scaleStrideT_ = 0;
   uint32_t outStride_ = 0;
   uint32_t format_ = 0; // 0 = fp16 matrix, 1 = int8 + fp16 scales
   std::vector<uint32_t> outShape_;

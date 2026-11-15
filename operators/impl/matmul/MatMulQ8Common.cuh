@@ -22,6 +22,22 @@
 #define CUT_DTYPE_SCALES_IS_INT8 0
 #endif
 
+// Weight layout switch. Q8_NK=0 is the transposed [K, N] layout every Q8
+// kernel was written for (strideBN = padded N in bytes, scaleStride = padded N).
+// Q8_NK=1 is the GGUF-native row-major [N, K] layout (strideBN = row stride in
+// bytes, scaleStride = row stride of the [N, K/32] scales). Templates that
+// support both set it from their variant's defines before including this.
+#ifndef Q8_NK
+#define Q8_NK 0
+#endif
+#if Q8_NK
+#define Q8_B_BYTE_IDX(k, n) ((n) * pc.strideBN + (k))
+#define Q8_B_SCALE_IDX(k, n) ((n) * pc.scaleStride + ((k) >> 5))
+#else
+#define Q8_B_BYTE_IDX(k, n) ((k) * pc.strideBN + (n))
+#define Q8_B_SCALE_IDX(k, n) (((k) >> 5) * pc.scaleStride + (n))
+#endif
+
 struct PushConstants {
     uint M;
     uint K;
@@ -127,13 +143,13 @@ __device__ __forceinline__ CUT_SCALAR_DTYPE_INPUT1 cut_loadA_fast(const CUT_VEC_
 __device__ __forceinline__ float cut_loadB_fast(const uint* __restrict__ packedB,
                                                 const CUT_VEC_DTYPE_SCALES* __restrict__ scalesB,
                                                 const PushConstants& pc, uint k, uint n) {
-    uint byteIdx = k * pc.strideBN + n;
+    uint byteIdx = Q8_B_BYTE_IDX(k, n);
     uint packed = packedB[byteIdx >> 2];
     uint shift = (byteIdx & 3u) * 8u;
     uint rawByte = (packed >> shift) & 0xFFu;
     int val = (int)((int)(rawByte << 24) >> 24);
 
-    uint scaleIdx = (k >> 5) * pc.scaleStride + n;
+    uint scaleIdx = Q8_B_SCALE_IDX(k, n);
 #if CUT_DTYPE_SCALES_IS_INT8
     int packedScale = scalesB[scaleIdx >> 4][(scaleIdx >> 2) & 3];
     uint scaleShift = (scaleIdx & 3u) * 8u;
@@ -153,7 +169,7 @@ __device__ __forceinline__ float cut_loadB(const uint* __restrict__ packedB,
     if (k >= pc.K || n >= pc.N) return 0.0f;
 
     // Read int8 value from B[k][n]
-    uint byteIdx = k * pc.strideBN + n;
+    uint byteIdx = Q8_B_BYTE_IDX(k, n);
     uint packed = packedB[byteIdx >> 2];
     uint shift = (byteIdx & 3u) * 8u;
     uint rawByte = (packed >> shift) & 0xFFu;
@@ -161,7 +177,7 @@ __device__ __forceinline__ float cut_loadB(const uint* __restrict__ packedB,
     int val = (int)((int)(rawByte << 24) >> 24);
 
     // Read per-block scale from scalesB[k/32][n]
-    uint scaleIdx = (k >> 5) * pc.scaleStride + n;
+    uint scaleIdx = Q8_B_SCALE_IDX(k, n);
 #if CUT_DTYPE_SCALES_IS_INT8
     int packedScale = scalesB[scaleIdx >> 4][(scaleIdx >> 2) & 3];
     uint scaleShift = (scaleIdx & 3u) * 8u;

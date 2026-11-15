@@ -3,8 +3,10 @@
 struct EmbeddingColPush {
     uint numIndices;
     uint embDim;
-    uint vocabStride;
-    uint scaleStride;
+    uint elemStrideD;
+    uint elemStrideT;
+    uint scaleStrideD;
+    uint scaleStrideT;
     uint outStride;
 };
 
@@ -25,7 +27,7 @@ extern "C" __global__ void cut_main(const uint* __restrict__ indices,
     uint i = gid / pc.embDim;
     uint d = gid % pc.embDim;
     uint t = indices[i];
-    uint idx = d * pc.vocabStride + t;
+    uint idx = d * pc.elemStrideD + t * pc.elemStrideT;
 
     float v;
     if (EMBCOL_FORMAT == 0) {
@@ -36,7 +38,7 @@ extern "C" __global__ void cut_main(const uint* __restrict__ indices,
         uint w = matrix[idx >> 2];
         int b = int(w >> ((idx & 3u) * 8u)) & 0xFF;
         b = (b ^ 0x80) - 0x80;
-        float s = __half2float(scalesM[(d >> 5) * pc.scaleStride + t]);
+        float s = __half2float(scalesM[(d >> 5) * pc.scaleStrideD + t * pc.scaleStrideT]);
         v = float(b) * s;
     }
 

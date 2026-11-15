@@ -47,14 +47,19 @@ void *VulkanStaging::reserve(size_t bytes) {
   const size_t aligned = (bytes + kAlignment - 1) & ~(kAlignment - 1);
 
   if (offset_ + aligned > capacity_) {
-    flush();
-    size_t newCapacity =
-        std::max(offset_ + aligned, std::max(capacity_ * 2, kMinCapacity));
-    if (capacity_ > 0) {
-      destroyStagingFn_(staging_);
+    flush(); // offset_ is 0 from here on
+    // Reuse the flushed buffer when the reservation fits it; otherwise grow
+    // (doubling, but not past kMaxCapacity unless one upload needs more).
+    if (aligned > capacity_) {
+      size_t newCapacity = std::max(
+          aligned,
+          std::min(std::max(capacity_ * 2, kMinCapacity), kMaxCapacity));
+      if (capacity_ > 0) {
+        destroyStagingFn_(staging_);
+      }
+      staging_ = createStagingFn_(newCapacity);
+      capacity_ = newCapacity;
     }
-    staging_ = createStagingFn_(newCapacity);
-    capacity_ = newCapacity;
   }
 
   void *ptr = static_cast<char *>(staging_.data) + offset_;

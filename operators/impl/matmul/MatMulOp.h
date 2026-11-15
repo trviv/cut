@@ -31,6 +31,14 @@ public:
 
   QuantFormat format() const { return format_; }
   MatMulFusion fusion() const { return fusion_; }
+  /// True for a Q8 weight in the GGUF-native row-major layout (values [N, K],
+  /// scales [N, K/32]) rather than the transposed [K, N] / [K/32, N] one.
+  bool q8RowMajor() const { return q8RowMajor_; }
+
+  /// Whether Q8 variant @p spec reads row-major [N, K] weights. A variant
+  /// reads exactly one layout, so callers sweeping the variant table must
+  /// pair each with weights in its own layout.
+  static bool isQ8RowMajorVariant(int spec);
 
   /// Set fusion mode after construction (called by optimizer passes).
   /// fusionOp is the unary or binary op code to apply.
@@ -63,6 +71,8 @@ private:
   /// True when the Q4 scales tensor also carries per-block mins in its lower
   /// half (affine / zero-point 4-bit). Drives specialization constant 3.
   bool q4Affine_ = false;
+  /// See q8RowMajor().
+  bool q8RowMajor_ = false;
   // Fusion-capable variant to fall back to if fusion is enabled while a
   // cooperative-matrix variant is selected (CoopMat shaders have no fusion
   // epilogue). Computed at construction alongside the primary selection.

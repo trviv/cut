@@ -8,6 +8,7 @@
 
 #include "impl/matmul/MatMulVariants.generated.h"
 #include "impl/transpose/TransposeVariants.generated.h"
+#include "impl/matmul/MatMulOp.h"
 #include "impl/matmul/MatMulQ8Variants.generated.h"
 #include "impl/matmul/MatMulQ4Variants.generated.h"
 #include "impl/conv2d/Conv2DOp.h"
@@ -558,8 +559,11 @@ static void benchQuantMatMul(Runtime &rt, int warmup, int iters, std::ostream &j
             rt,
             [&]() {
               auto bufA = rt.createTensor({s.M, s.K}, DataType::Float32, hostA.data());
-              auto bufB = rt.createTensor({s.K, s.N}, DataType::Int8, q8B.data());
-              auto bufS = rt.createTensor({s.K / 32, s.N}, DataType::Float16, scales.data());
+              const bool nk = MatMulOpNode::isQ8RowMajorVariant(vi);
+              auto bufB = nk ? rt.createTensor({s.N, s.K}, DataType::Int8, q8B.data())
+                             : rt.createTensor({s.K, s.N}, DataType::Int8, q8B.data());
+              auto bufS = nk ? rt.createTensor({s.N, s.K / 32}, DataType::Float16, scales.data())
+                             : rt.createTensor({s.K / 32, s.N}, DataType::Float16, scales.data());
               rt.ops().matmul(bufA, bufB, bufS, vi);
             },
             warmup, iters);
@@ -601,8 +605,11 @@ static void benchQuantMatMul(Runtime &rt, int warmup, int iters, std::ostream &j
             rt,
             [&]() {
               auto bufA = rt.createTensor({s.M, s.K}, DataType::Float32, hostA.data());
-              auto bufB = rt.createTensor({s.K, s.N}, DataType::Int8, q8B.data());
-              auto bufS = rt.createTensor({s.K / 32, s.N}, DataType::Float16, scales.data());
+              const bool nk = MatMulOpNode::isQ8RowMajorVariant(vi);
+              auto bufB = nk ? rt.createTensor({s.N, s.K}, DataType::Int8, q8B.data())
+                             : rt.createTensor({s.K, s.N}, DataType::Int8, q8B.data());
+              auto bufS = nk ? rt.createTensor({s.N, s.K / 32}, DataType::Float16, scales.data())
+                             : rt.createTensor({s.K / 32, s.N}, DataType::Float16, scales.data());
               rt.ops().matmulUnary(UnarySilu, bufA, bufB, bufS, vi);
             },
             warmup, iters);

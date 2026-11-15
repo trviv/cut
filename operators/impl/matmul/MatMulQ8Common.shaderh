@@ -1,3 +1,19 @@
+// Weight layout switch. Q8_NK=0 is the transposed [K, N] layout every Q8
+// kernel was written for (strideBN = padded N in bytes, scaleStride = padded N).
+// Q8_NK=1 is the GGUF-native row-major [N, K] layout (strideBN = row stride in
+// bytes, scaleStride = row stride of the [N, K/32] scales). Templates that
+// support both set it from their variant's defines before including this.
+#ifndef Q8_NK
+#define Q8_NK 0
+#endif
+#if Q8_NK
+#define Q8_B_BYTE_IDX(k, n) ((n) * pc.strideBN + (k))
+#define Q8_B_SCALE_IDX(k, n) ((n) * pc.scaleStride + ((k) >> 5))
+#else
+#define Q8_B_BYTE_IDX(k, n) ((k) * pc.strideBN + (n))
+#define Q8_B_SCALE_IDX(k, n) (((k) >> 5) * pc.scaleStride + (n))
+#endif
+
 struct PushConstants {
     uint M;           // rows of A / rows of output
     uint K;           // cols of A / rows of B (inner dimension)
@@ -108,13 +124,13 @@ void writeOutput(uint row, uint col, %SCALAR_DTYPE_OUTPUT% value) {
 
 // Unchecked B load — skip bounds check (caller guarantees in-bounds)
 float loadB_fast(uint k, uint n) {
-    uint byteIdx = k * pc.strideBN + n;
+    uint byteIdx = Q8_B_BYTE_IDX(k, n);
     uint packed = packedB[byteIdx >> 2];
     uint shift = (byteIdx & 3u) * 8u;
     uint rawByte = (packed >> shift) & 0xFFu;
     int val = (int)((int)(rawByte << 24) >> 24);
 
-    uint scaleIdx = (k >> 5) * pc.scaleStride + n;
+    uint scaleIdx = Q8_B_SCALE_IDX(k, n);
 #ifdef DTYPE_SCALES_IS_INT8
     int packedScale = scalesB[scaleIdx >> 4][(scaleIdx >> 2) & 3];
     uint scaleShift = (scaleIdx & 3u) * 8u;
@@ -133,7 +149,7 @@ float loadB(uint k, uint n) {
     if (k >= pc.K || n >= pc.N) return 0.0f;
 
     // Read int8 value from B[k][n]
-    uint byteIdx = k * pc.strideBN + n;
+    uint byteIdx = Q8_B_BYTE_IDX(k, n);
     uint packed = packedB[byteIdx >> 2];
     uint shift = (byteIdx & 3u) * 8u;
     uint rawByte = (packed >> shift) & 0xFFu;
@@ -141,7 +157,7 @@ float loadB(uint k, uint n) {
     int val = (int)((int)(rawByte << 24) >> 24);
 
     // Read per-block scale from scalesB[k/32][n]
-    uint scaleIdx = (k >> 5) * pc.scaleStride + n;
+    uint scaleIdx = Q8_B_SCALE_IDX(k, n);
 #ifdef DTYPE_SCALES_IS_INT8
     int packedScale = scalesB[scaleIdx >> 4][(scaleIdx >> 2) & 3];
     uint scaleShift = (scaleIdx & 3u) * 8u;

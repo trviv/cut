@@ -1360,7 +1360,8 @@
      "defines": {
       "TILE_SIZE": 16,
       "TM": 4,
-      "TN": 4
+      "TN": 4,
+      "Q8_NK": 0
      },
      "wg": [
       16,
@@ -1494,7 +1495,9 @@
      "name": "CoopMatTiled",
      "template": "MatMulQ8CoopMatTiled",
      "compiler": "glsl",
-     "defines": {},
+     "defines": {
+      "Q8_NK": 0
+     },
      "wg": [
       128,
       1
@@ -1504,6 +1507,83 @@
       32
      ],
      "description": "Q8 CoopMat 2x2 Tiled (dequant B\u2192fp16, tensor core)",
+     "dtype_slots": {
+      "combos": [
+       {
+        "input1": "Float32",
+        "scales": "Float16",
+        "output": "Float32"
+       }
+      ]
+     }
+    },
+    {
+     "name": "GemvNK",
+     "template": "MatMulQ8GemvNK",
+     "defines": {},
+     "wg": [
+      32,
+      4
+     ],
+     "eff_tile": [
+      1,
+      4
+     ],
+     "description": "Q8 GEMV over row-major [N,K] weights (M=1, one row per wave, coalesced along K)",
+     "dtype_slots": {
+      "combos": [
+       {
+        "input1": "Float32",
+        "scales": "Float16",
+        "output": "Float32"
+       }
+      ]
+     }
+    },
+    {
+     "name": "VecT16R4x4NK",
+     "template": "MatMulQ8TiledRegVec",
+     "defines": {
+      "TILE_SIZE": 16,
+      "TM": 4,
+      "TN": 4,
+      "Q8_NK": 1
+     },
+     "wg": [
+      16,
+      16
+     ],
+     "eff_tile": [
+      64,
+      64
+     ],
+     "description": "Q8 Vec4 T16 R4x4 over row-major [N,K] weights",
+     "dtype_slots": {
+      "combos": [
+       {
+        "input1": "Float32",
+        "scales": "Float16",
+        "output": "Float32"
+       }
+      ]
+     }
+    },
+    {
+     "name": "CoopMatTiledNK",
+     "template": "MatMulQ8CoopMatTiled",
+     "compiler": "glsl",
+     "defines": {
+      "Q8_NK": 1
+     },
+     "wg": [
+      128,
+      1
+     ],
+     "eff_tile": [
+      32,
+      32
+     ],
+     "description": "Q8 CoopMat 2x2 Tiled over row-major [N,K] weights (dequant B\u2192fp16, tensor core)",
      "dtype_slots": {
       "combos": [
        {

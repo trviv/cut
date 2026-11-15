@@ -4,14 +4,44 @@
 // Tensor-core MMA via inline-PTX helpers (mma.h is unusable under NVRTC).
 #include "MatMulCoopMatCommon.cuh"
 
+#ifndef Q8_NK
+#define Q8_NK 0   // 1 = row-major [N, K] weights; see MatMulQ8CoopMatTiled.comp
+#endif
+
+#if Q8_NK
+// Explicitly aligned load types: the prelude's float4 is a 4-byte-aligned
+// struct, which compiles to scalar loads (see MatMulQ8GemvNK.cu).
+struct __align__(16) cut_nk_f32x4 { float x, y, z, w; };
+struct __align__(8) cut_nk_u32x2 { unsigned int x, y; };
+
+// B fragment from a column-major 16x16 tile (B[k][n] = s[n * ldm + k]): the two
+// K-adjacent fp16 of each b32 are contiguous, so each is one aligned 32-bit
+// read (ldm and the base offset are even). Same fragment as cutLoadB16.
+__device__ __forceinline__ void cutLoadB16ColMajor(FragB16 &b, const half *s, int ldm, int lane) {
+    int gid = lane >> 2;
+    int t = (lane & 3) * 2;
+    b.lo[0] = *reinterpret_cast<const unsigned int *>(s + (gid    ) * ldm + t);
+    b.lo[1] = *reinterpret_cast<const unsigned int *>(s + (gid    ) * ldm + t + 8);
+    b.hi[0] = *reinterpret_cast<const unsigned int *>(s + (gid + 8) * ldm + t);
+    b.hi[1] = *reinterpret_cast<const unsigned int *>(s + (gid + 8) * ldm + t + 8);
+}
+#endif
+
 extern "C" __global__ void cut_main(const float* __restrict__ dataA,
                                     const unsigned int* __restrict__ packedB,
                                     const half* __restrict__ scalesB,
                                     const float* __restrict__ dataD,
                                     float* __restrict__ dataC,
                                     Q8CoopMatPush pc) {
+#if Q8_NK
+    // Padded 40-element rows (bank-conflict-free fragment loads); B stored
+    // N-major and read column-major. See the .comp.
+    __shared__ __align__(16) half tileA_sh[32 * 40];   // 32 rows x 32 K (+pad)
+    __shared__ __align__(16) half tileB_sh[32 * 40];   // 32 cols x 32 K (+pad)
+#else
     __shared__ __align__(16) half tileA_sh[32 * 16];   // 32 rows x 16 K
     __shared__ half tileB_sh[16 * 32];                 // 16 K x 32 cols
+#endif
     __shared__ float tileC_sh[32 * 32];                // 32 x 32 output
 
     uint tid = threadIdx.x;      // 0..127
@@ -32,6 +62,53 @@ extern "C" __global__ void cut_main(const float* __restrict__ dataA,
     Acc16 acc;
     zeroAcc16(acc);
 
+#if Q8_NK
+    // Row-major [N, K] weights: 32 K per stage, so each weight row yields one
+    // whole 32-byte sector (one Q8_0 block, one scale). See the .comp.
+    for (uint k = 0; k < pc.K; k += 32u) {
+        // 16-byte A loads (strideA and k are multiples of 4): 2 per thread.
+        for (uint i = tid; i < 256u; i += 128u) {
+            uint row = i >> 3;
+            uint col = (i & 7u) << 2;
+            uint gRow = tileRowStart + row;
+            cut_nk_f32x4 v = {0.0f, 0.0f, 0.0f, 0.0f};
+            if (gRow < pc.M)
+                v = *reinterpret_cast<const cut_nk_f32x4*>(dataA + gRow * pc.strideA + k + col);
+            half* dst = tileA_sh + row * 40u + col;
+            dst[0] = (half)v.x; dst[1] = (half)v.y; dst[2] = (half)v.z; dst[3] = (half)v.w;
+        }
+        {
+            uint nB = tid >> 2;
+            uint kq = (tid & 3u) << 3;
+            uint gN = tileColStart + nB;
+            uint w0 = (gN * pc.strideBN + k + kq) >> 2;   // even: 8-byte aligned
+            cut_nk_u32x2 pw = *reinterpret_cast<const cut_nk_u32x2*>(packedB + w0);
+            int p0 = (int)pw.x;
+            int p1 = (int)pw.y;
+            half s = scalesB[gN * pc.scaleStride + (k >> 5)];
+            tileB_sh[nB * 40u + kq + 0] = (half)((float)((p0 << 24) >> 24)) * s;
+            tileB_sh[nB * 40u + kq + 1] = (half)((float)((p0 << 16) >> 24)) * s;
+            tileB_sh[nB * 40u + kq + 2] = (half)((float)((p0 <<  8) >> 24)) * s;
+            tileB_sh[nB * 40u + kq + 3] = (half)((float)(p0 >> 24)) * s;
+            tileB_sh[nB * 40u + kq + 4] = (half)((float)((p1 << 24) >> 24)) * s;
+            tileB_sh[nB * 40u + kq + 5] = (half)((float)((p1 << 16) >> 24)) * s;
+            tileB_sh[nB * 40u + kq + 6] = (half)((float)((p1 <<  8) >> 24)) * s;
+            tileB_sh[nB * 40u + kq + 7] = (half)((float)(p1 >> 24)) * s;
+        }
+        __syncthreads();
+        if (validTile) {
+            #pragma unroll
+            for (uint kk = 0; kk < 32u; kk += 16u) {
+                FragA16 matA;
+                cutLoadA16(matA, tileA_sh + subTileRow * 16u * 40u + kk, 40, lane);
+                FragB16 matB;
+                cutLoadB16ColMajor(matB, tileB_sh + subTileCol * 16u * 40u + kk, 40, lane);
+                cutMma16(acc, matA, matB);
+            }
+        }
+        __syncthreads();
+    }
+#else
     for (uint k = 0; k < pc.K; k += 16u) {
         // Load A tile (32x16): float32 -> fp16. 512 elements, 128 threads -> 4 each.
         for (uint i = tid; i < 512u; i += 128u) {
@@ -86,6 +163,7 @@ extern "C" __global__ void cut_main(const float* __restrict__ dataA,
 
         __syncthreads();
     }
+#endif
 
     // Store 16x16 accumulator into the 32x32 shared output tile.
     if (validTile) {

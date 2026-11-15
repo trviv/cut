@@ -3439,6 +3439,20 @@ TEST_F(MatrixOpsTest, MatMulQ8_AllVariants_VsReference) {
   }
 }
 
+TEST_F(MatrixOpsTest, MatMulQ8_RowMajor_VsReference) {
+  bool found = false;
+  for (const auto &c : opregistry::allOpCases()) {
+    if (c.name != "quantmatmul/q8_rowmajor")
+      continue;
+    found = true;
+    SCOPED_TRACE(c.name);
+    Tensor out = c.run(*runtime_, -1);
+    opregistry::VerifyResult vr = c.verify(*runtime_, out);
+    EXPECT_TRUE(vr.ok) << c.name << ": " << vr.detail;
+  }
+  EXPECT_TRUE(found) << "quantmatmul/q8_rowmajor is not registered";
+}
+
 TEST_F(MatrixOpsTest, MatMulQ4_AllVariants_VsReference) {
   for (const auto &c : opregistry::allOpCases()) {
     if (c.name != "quantmatmul/q4_allvariants")

@@ -4,6 +4,11 @@
 #extension GL_KHR_shader_subgroup_basic : enable
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
 
+// 1 = row-major [N, K] weights (GGUF-native Q8_0: values [N, K], scales
+// [N, K/32]); strideBN / scaleStride are then ROW strides of those two arrays.
+// Set from the variant's defines in shaders.json.
+#define Q8_NK %Q8_NK%
+
 // Q8 Cooperative Matrix Tiled Matmul: C[M,N] = A[M,K] * dequant(B[K,N])
 //
 // Strategy: Dequantize int8 B → fp16 and convert fp32 A → fp16 in shared memory,
@@ -53,8 +58,19 @@ layout(set = 0, binding = 3) readonly buffer BufferD { float dataD[]; };
 layout(set = 0, binding = 4) buffer BufferC { float dataC[]; };
 
 // Shared memory tiles
+#if Q8_NK
+// Row-major weights stage 32 K per trip (see the K-loop below). Both tiles
+// are padded to a 40-element row (NK_LDS) so the 16x16 fragment loads land on
+// 32 distinct banks; at a 32-element row they were 4-way conflicted. The B
+// tile is stored N-major (tileB_sh[n * NK_LDS + k]) so each thread writes its
+// column's 8 dequantized values contiguously, and is read column-major.
+#define NK_LDS 40u
+shared float16_t tileA_sh[32 * 40];   // 32 rows × 32 K (+8 pad)
+shared float16_t tileB_sh[32 * 40];   // 32 cols × 32 K (+8 pad), N-major
+#else
 shared float16_t tileA_sh[32 * 16];   // 32 rows × 16 K = 1024 bytes
 shared float16_t tileB_sh[16 * 32];   // 16 K × 32 cols = 1024 bytes
+#endif
 shared float     tileC_sh[32 * 32];   // 32 × 32 output  = 4096 bytes
 
 void main() {
@@ -77,6 +93,59 @@ void main() {
     coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc =
         coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
 
+#if Q8_NK
+    // Row-major weights [N, K]: stage 32 K per trip so that each weight row
+    // contributes one whole 32-byte sector — exactly one Q8_0 block, under one
+    // scale — instead of the half sector a 16-K stage would read. Two MMAs per
+    // pair of barriers. Requires K % 32 == 0 (whole Q8 blocks).
+    for (uint k = 0; k < K; k += 32) {
+        // A tile (32×32): float32 → fp16, 8 values per thread; a row's 32
+        // floats are one 128-byte segment.
+        for (uint i = tid; i < 1024; i += 128) {
+            uint row = i >> 5;
+            uint col = i & 31;
+            uint gRow = tileRowStart + row;
+            float val = (gRow < M) ? dataA[gRow * strideA + k + col] : 0.0;
+            tileA_sh[row * NK_LDS + col] = float16_t(val);
+        }
+
+        // B tile (32 K × 32 N): thread → column nB, 8 consecutive K (two
+        // words); 4 threads cover a column's 32 bytes.
+        {
+            uint nB = tid >> 2u;          // 0..31
+            uint kq = (tid & 3u) << 3u;   // 0, 8, 16, 24
+            uint gN = tileColStart + nB;
+            uint w0 = (gN * strideBN + k + kq) >> 2u;
+            int p0 = int(packedB[w0]);
+            int p1 = int(packedB[w0 + 1u]);
+            float16_t s = scalesB[gN * scaleStride + (k >> 5u)];
+            tileB_sh[nB * NK_LDS + kq + 0u] = float16_t(float((p0 << 24) >> 24)) * s;
+            tileB_sh[nB * NK_LDS + kq + 1u] = float16_t(float((p0 << 16) >> 24)) * s;
+            tileB_sh[nB * NK_LDS + kq + 2u] = float16_t(float((p0 <<  8) >> 24)) * s;
+            tileB_sh[nB * NK_LDS + kq + 3u] = float16_t(float(p0 >> 24)) * s;
+            tileB_sh[nB * NK_LDS + kq + 4u] = float16_t(float((p1 << 24) >> 24)) * s;
+            tileB_sh[nB * NK_LDS + kq + 5u] = float16_t(float((p1 << 16) >> 24)) * s;
+            tileB_sh[nB * NK_LDS + kq + 6u] = float16_t(float((p1 <<  8) >> 24)) * s;
+            tileB_sh[nB * NK_LDS + kq + 7u] = float16_t(float(p1 >> 24)) * s;
+        }
+
+        barrier();
+
+        if (validTile) {
+            for (uint kk = 0; kk < 32; kk += 16) {
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matA;
+                coopMatLoad(matA, tileA_sh, subTileRow * 16u * NK_LDS + kk, NK_LDS,
+                            gl_CooperativeMatrixLayoutRowMajor);
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matB;
+                coopMatLoad(matB, tileB_sh, subTileCol * 16u * NK_LDS + kk, NK_LDS,
+                            gl_CooperativeMatrixLayoutColumnMajor);
+                acc = coopMatMulAdd(matA, matB, acc);
+            }
+        }
+
+        barrier();
+    }
+#else
     // K-loop: process K in chunks of 16
     for (uint k = 0; k < K; k += 16) {
 
@@ -145,6 +214,7 @@ void main() {
 
         barrier();
     }
+#endif
 
     // === Store result via shared memory (handles non-aligned M) ===
     // Each subgroup stores its 16×16 accumulator into the 32×32 shared tile

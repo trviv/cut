@@ -51,6 +51,13 @@ public:
 private:
   static constexpr size_t kAlignment = 16;
   static constexpr size_t kMinCapacity = 16 * 1024 * 1024; // 16 MB
+  // Growth stops here: past it a full buffer is flushed and reused instead of
+  // doubled. Uncapped, an upload-only stretch (model load with no dispatch in
+  // between to trigger flushTransfers) grew the buffer toward the total upload
+  // size — GBs of host-visible memory and one giant copy submission, which on
+  // the RX 9070 outlasted the amdgpu ring timeout. A single upload larger than
+  // the cap still gets a buffer of its own size.
+  static constexpr size_t kMaxCapacity = 256 * 1024 * 1024; // 256 MB
 
   CreateStagingFn createStagingFn_;
   DestroyStagingFn destroyStagingFn_;

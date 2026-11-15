@@ -21,12 +21,33 @@
 #define TILE_SIZE %TILE_SIZE%
 #define TM %TM%
 #define TN %TN%
+// 1 = row-major [N, K] weights (see MatMulQ8Common.shaderh)
+#define Q8_NK %Q8_NK%
 
 #include "MatMulQ8Common.shaderh"
 
 // +1 padding on inner dimension to avoid shared memory bank conflicts
 groupshared %SCALAR_DTYPE_INPUT1% tileA[TILE_SIZE * TM][TILE_SIZE + 1];
 groupshared float tileB[TILE_SIZE][TILE_SIZE * TN + 1];
+
+#if Q8_NK
+// Cooperative B-tile load for row-major [N, K] weights (256 threads, a
+// 16 K x 64 N tile): one uint32 = 4 adjacent K of one column, inside one Q8
+// block, so they share one scale. Caller guarantees the tile is in bounds.
+void loadTileB_NK(uint tid, uint tileKStart, uint blockColStart) {
+    uint nB = tid >> 2;          // 0..63
+    uint kq = (tid & 3u) << 2;   // 0, 4, 8, 12
+    uint gB_n = blockColStart + nB;
+    uint gB_k = tileKStart + kq;
+    int sp = int(packedB[(gB_n * pc.strideBN + gB_k) >> 2]);
+    uint si = gB_n * pc.scaleStride + (gB_k >> 5);
+    float s = float(scalesB[si >> 2][si & 3]);
+    tileB[kq + 0][nB] = float((sp << 24) >> 24) * s;
+    tileB[kq + 1][nB] = float((sp << 16) >> 24) * s;
+    tileB[kq + 2][nB] = float((sp <<  8) >> 24) * s;
+    tileB[kq + 3][nB] = float(sp >> 24) * s;
+}
+#endif
 
 [numthreads(TILE_SIZE, TILE_SIZE, 1)]
 void main(uint3 GTid : SV_GroupThreadID, uint3 Gid : SV_GroupID) {
@@ -72,6 +93,25 @@ void main(uint3 GTid : SV_GroupThreadID, uint3 Gid : SV_GroupID) {
             tileA[tileA_row][tileA_col + 2] = vA[2];
             tileA[tileA_row][tileA_col + 3] = vA[3];
 
+#if Q8_NK
+            // Row-major [N, K] weights: one uint32 = 4 adjacent K values of one
+            // column n, all inside one Q8 block (tileKStart is 16-aligned), so
+            // they share a single scale. 4 threads cover a column's 16 K.
+            {
+                uint nB = tid >> 2;          // 0..63
+                uint kq = (tid & 3u) << 2;   // 0, 4, 8, 12
+                uint gB_n = blockColStart + nB;
+                uint gB_k = tileKStart + kq;
+                uint packed = packedB[(gB_n * pc.strideBN + gB_k) >> 2];
+                int sp = int(packed);
+                uint si = gB_n * pc.scaleStride + (gB_k >> 5);
+                float s = float(scalesB[si >> 2][si & 3]);
+                tileB[kq + 0][nB] = float((sp << 24) >> 24) * s;
+                tileB[kq + 1][nB] = float((sp << 16) >> 24) * s;
+                tileB[kq + 2][nB] = float((sp <<  8) >> 24) * s;
+                tileB[kq + 3][nB] = float(sp >> 24) * s;
+            }
+#else
             // Packed cooperative load for tileB (int8 → dequant → float)
             // One uint32 = 4 adjacent int8 values; one vec4 scale load for 4 columns
             {
@@ -109,6 +149,7 @@ void main(uint3 GTid : SV_GroupThreadID, uint3 Gid : SV_GroupID) {
                 tileB[tileB_row][tileB_col + 2] = b2 * s2;
                 tileB[tileB_row][tileB_col + 3] = b3 * s3;
             }
+#endif
 
             GroupMemoryBarrierWithGroupSync();
 
@@ -197,10 +238,26 @@ void main(uint3 GTid : SV_GroupThreadID, uint3 Gid : SV_GroupID) {
                 tileA[localRow + m * TILE_SIZE][localCol] =
                     loadA(blockRowStart + localRow + m * TILE_SIZE, tileKStart + localCol);
             }
+#if Q8_NK
+            // B does not depend on M: a partial-M tile that is full in N and
+            // K still takes the cooperative row-major load. The per-element
+            // loadB() reads a different weight row per lane in this layout
+            // (1/32 of each line used), which on the RX 9070 made an M=16
+            // prefill outlast the GPU's ring timeout.
+            if (fullN && tileKStart + TILE_SIZE <= pc.K) {
+                loadTileB_NK(tid, tileKStart, blockColStart);
+            } else {
+                [unroll] for (uint n = 0; n < TN; n++) {
+                    tileB[localRow][localCol + n * TILE_SIZE] =
+                        loadB(tileKStart + localRow, blockColStart + localCol + n * TILE_SIZE);
+                }
+            }
+#else
             [unroll] for (uint n = 0; n < TN; n++) {
                 tileB[localRow][localCol + n * TILE_SIZE] =
                     loadB(tileKStart + localRow, blockColStart + localCol + n * TILE_SIZE);
             }
+#endif
 
             GroupMemoryBarrierWithGroupSync();
 

@@ -4,6 +4,7 @@
 #include "impl/conv1d/Conv1DVariants.generated.h"
 #include "impl/conv2d/Conv2DVariants.generated.h"
 #include "impl/dequant/DequantOp.h"
+#include "impl/matmul/MatMulOp.h"
 #include "impl/matmul/MatMulQ4Variants.generated.h"
 #include "impl/matmul/MatMulQ8Variants.generated.h"
 #include "impl/matmul/MatMulVariants.generated.h"
@@ -2139,6 +2140,9 @@ inline VerifyResult q8AllVariantsVerify(Runtime& rt) {
     std::string name = getMatMulQ8VariantName(vi);
     if (name.find("Dot") != std::string::npos || name.find("CoopMat") != std::string::npos)
       continue;
+    // Row-major [N, K] variants are covered by q8RowMajorVerify.
+    if (MatMulOpNode::isQ8RowMajorVariant(vi))
+      continue;
     auto bufC = rt.ops().matmul(bufA, bufB, bufS, vi);
     std::vector<float> got(M * N);
     rt.copyFromTensor(bufC, got.data(), M * N * sizeof(float));
@@ -2148,6 +2152,149 @@ inline VerifyResult q8AllVariantsVerify(Runtime& rt) {
     ++tested;
   }
   if (tested <= 1) return {false, "expected multiple compiled Q8 variants, got " + std::to_string(tested)};
+  return {true, ""};
+}
+
+// Round to the nearest fp16 value (ties to even), returned as float: what a
+// float -> half conversion on the GPU produces. Used to emulate the CoopMat
+// kernel's fp16 operands exactly. f32_to_f16 truncates, so it cannot.
+inline float rowMajorTestRoundF16(float x) {
+  if (x == 0.0f || !std::isfinite(x)) return x;
+  int e = 0;
+  float m = std::frexp(x, &e);           // x = m * 2^e, 0.5 <= |m| < 1
+  if (e - 1 < -14)                       // fp16 subnormal: quantum 2^-24
+    return std::ldexp(std::nearbyint(std::ldexp(x, 24)), -24);
+  return std::ldexp(std::nearbyint(std::ldexp(m, 11)), e - 11);
+}
+
+// Q8 weights in the GGUF-native row-major layout: values [N, K], scales
+// [N, K/32]. Every row-major variant, the auto-selected kernel, both fusion
+// epilogues and the EmbeddingCol row gather, against a host reference. The
+// shapes cover N == K (the layout must come from the scales shape, not the
+// values shape), N not a multiple of 4, a scales row (K/32 = 3) that pads to
+// 4, and M > 1 with partial tiles for the GEMM kernels.
+inline VerifyResult q8RowMajorVerify(Runtime& rt) {
+  struct Shape { uint32_t M, K, N; };
+  const Shape shapes[] = {{1, 64, 64}, {1, 96, 5}, {1, 576, 40},
+                          {33, 64, 64}, {40, 96, 96}, {17, 128, 32}};
+  for (const auto& sh : shapes) {
+    const uint32_t M = sh.M, K = sh.K, N = sh.N, blocks = K / 32;
+    auto dataA = generateTestData<float>(M * K, 7);
+    std::vector<int8_t> w(static_cast<size_t>(N) * K);
+    for (size_t i = 0; i < w.size(); ++i) w[i] = static_cast<int8_t>(static_cast<int>((i * 37 + 11) % 255) - 127);
+    std::vector<uint16_t> sc16(static_cast<size_t>(N) * blocks);
+    std::vector<float> scR(sc16.size());  // the fp16-rounded scales the GPU sees
+    for (size_t i = 0; i < sc16.size(); ++i) {
+      sc16[i] = f32_to_f16(0.002f + 0.0007f * static_cast<float>(i % 23));
+      scR[i] = halfToFloat(sc16[i]);
+    }
+    std::vector<float> dataD = generateTestData<float>(M * N, 9);
+
+    // ref: exact fp32-operand result. ref16: the CoopMat kernel's arithmetic —
+    // A rounded to fp16, B dequantized as an fp16 product int8 * scale — with
+    // mag16 the sum of |terms|, which bounds its fp32 accumulation error.
+    std::vector<float> ref(static_cast<size_t>(M) * N, 0.0f);
+    std::vector<float> ref16(ref.size(), 0.0f), mag16(ref.size(), 0.0f);
+    for (uint32_t m = 0; m < M; ++m)
+      for (uint32_t n = 0; n < N; ++n) {
+        double acc = 0.0, acc16 = 0.0, mag = 0.0;
+        for (uint32_t k = 0; k < K; ++k) {
+          float a = dataA[m * K + k];
+          float b = static_cast<float>(w[static_cast<size_t>(n) * K + k]);
+          float s = scR[static_cast<size_t>(n) * blocks + k / 32];
+          acc += static_cast<double>(a) * b * s;
+          double t = static_cast<double>(rowMajorTestRoundF16(a)) * rowMajorTestRoundF16(b * s);
+          acc16 += t;
+          mag += std::abs(t);
+        }
+        ref[m * N + n] = static_cast<float>(acc);
+        ref16[m * N + n] = static_cast<float>(acc16);
+        mag16[m * N + n] = static_cast<float>(mag);
+      }
+
+    auto bufA = rt.createTensor({M, K}, DataType::Float32, dataA.data());
+    auto bufW = rt.createTensor({N, K}, DataType::Int8, w.data());
+    auto bufS = rt.createTensor({N, blocks}, DataType::Float16, sc16.data());
+    auto bufD = rt.createTensor({M, N}, DataType::Float32, dataD.data());
+    const std::string tag = " [M=" + std::to_string(M) + " K=" + std::to_string(K) +
+                            " N=" + std::to_string(N) + "]";
+
+    // fp32-operand kernels must match ref closely. The CoopMat kernel is held
+    // to its own emulated arithmetic (ref16), where only accumulation order
+    // differs — tight enough that an indexing slip cannot hide in rounding.
+    const bool coopAuto = M > 1 && rt.store().caps().cooperativeMatrix &&
+                          rt.store().caps().subgroupSize == 32 && N % 32 == 0;
+    auto check = [&](const Tensor& c, const std::string& what, auto&& expect,
+                     bool coop = false) -> VerifyResult {
+      std::vector<float> got(static_cast<size_t>(M) * N);
+      rt.copyFromTensor(c, got.data(), got.size() * sizeof(float));
+      for (uint32_t i = 0; i < M * N; ++i) {
+        float e = expect(i);
+        float tol = coop ? 1e-4f * mag16[i] + 1e-4f : std::abs(e) * 1e-4f + 1e-3f;
+        if (!(std::abs(got[i] - e) <= tol))
+          return {false, what + tag + " mismatch at " + std::to_string(i) + ": got " +
+                             std::to_string(got[i]) + " want " + std::to_string(e)};
+      }
+      return {true, ""};
+    };
+
+    for (int vi = 0; vi < kMatMulQ8VariantCount; ++vi) {
+      if (!MatMulOpNode::isQ8RowMajorVariant(vi)) continue;
+      std::string name = getMatMulQ8VariantName(vi);
+      if (!getCompiledMatMulQ8(vi, DataType::Float32, DataType::Float16, DataType::Float32))
+        continue;
+      bool gemv = name.find("Gemv") != std::string::npos;
+      bool coop = name.find("CoopMat") != std::string::npos;
+      if (gemv != (M == 1)) continue;
+      // Selected only on 32-lane subgroups (see quantCoopMatUsable in MatMulOp.cpp).
+      if (coop && (!rt.store().caps().cooperativeMatrix || rt.store().caps().subgroupSize != 32 ||
+                   N % 32 != 0))
+        continue;
+      const auto& rr = coop ? ref16 : ref;
+      auto r = check(rt.ops().matmul(bufA, bufW, bufS, static_cast<uint32_t>(vi)), name,
+                     [&](uint32_t i) { return rr[i]; }, coop);
+      if (!r.ok) return r;
+    }
+    const auto& ra = coopAuto ? ref16 : ref;
+    auto r = check(rt.ops().matmul(bufA, bufW, bufS), "auto", [&](uint32_t i) { return ra[i]; },
+                   coopAuto);
+    if (!r.ok) return r;
+    // The epilogues act on the accumulated value in fp32, so each is held to
+    // the same reference (and tolerance) as the plain auto-selected kernel.
+    r = check(rt.ops().matmulUnary(UnarySilu, bufA, bufW, bufS), "auto+silu",
+              [&](uint32_t i) { return ra[i] / (1.0f + std::exp(-ra[i])); }, coopAuto);
+    if (!r.ok) return r;
+    r = check(rt.ops().matmulBinary(BinaryAdd, bufA, bufW, bufS, bufD), "auto+add",
+              [&](uint32_t i) { return ra[i] + dataD[i]; }, coopAuto);
+    if (!r.ok) return r;
+
+    // A [K, N] variant must refuse row-major weights rather than misread them.
+    bool threw = false;
+    try {
+      rt.ops().matmul(bufA, bufW, bufS, static_cast<uint32_t>(kMatMulQ8DefaultVariant));
+    } catch (const std::exception&) {
+      threw = true;
+    }
+    if (!threw) return {false, "transposed-layout variant accepted row-major weights" + tag};
+
+    // EmbeddingCol on the same matrix read as a row-major [vocab=N, dim=K]
+    // head: the embedding of token t is dequantized row t.
+    if (M == 1) {
+      std::vector<uint32_t> ids = {0u, N - 1u, N / 2u};
+      auto bufIds = rt.createTensor({3}, DataType::UInt32, ids.data());
+      auto emb = rt.ops().embeddingCol(bufIds, bufW, bufS);
+      std::vector<float> got(3 * K);
+      rt.copyFromTensor(emb, got.data(), got.size() * sizeof(float));
+      for (uint32_t i = 0; i < 3; ++i)
+        for (uint32_t d = 0; d < K; ++d) {
+          float e = w[static_cast<size_t>(ids[i]) * K + d] *
+                    scR[static_cast<size_t>(ids[i]) * blocks + d / 32];
+          if (std::abs(got[i * K + d] - e) > 1e-6f + std::abs(e) * 1e-6f)
+            return {false, "embeddingCol row-major" + tag + " mismatch at token " +
+                               std::to_string(ids[i]) + " d=" + std::to_string(d)};
+        }
+    }
+  }
   return {true, ""};
 }
 
@@ -3716,6 +3863,14 @@ cases.push_back(std::move(c));
     c.family = "quantmatmul";
     c.run = [](Runtime &rt, int) { return quantMatmulRun(rt); };
     c.verify = [](Runtime &rt, const Tensor &) { return q8AllVariantsVerify(rt); };
+    cases.push_back(std::move(c));
+  }
+  {
+    OpCase c;
+    c.name = "quantmatmul/q8_rowmajor";
+    c.family = "quantmatmul";
+    c.run = [](Runtime &rt, int) { return quantMatmulRun(rt); };
+    c.verify = [](Runtime &rt, const Tensor &) { return q8RowMajorVerify(rt); };
     cases.push_back(std::move(c));
   }
   {

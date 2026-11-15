@@ -1,6 +1,7 @@
 #include "impl/avgpool2d/AvgPool2DVariants.generated.h"
 #include "impl/conv1d/Conv1DVariants.generated.h"
 #include "impl/conv2d/Conv2DVariants.generated.h"
+#include "impl/matmul/MatMulOp.h"
 #include "impl/matmul/MatMulQ8Variants.generated.h"
 #include "impl/matmul/MatMulVariants.generated.h"
 #include "impl/maxpool2d/MaxPool2DVariants.generated.h"
@@ -290,6 +291,10 @@ static void benchmarkMatMulQ8(Runtime &runtime, int warmup, int iterations) {
       std::string vname(kMatMulQ8Variants[vi].name);
       if (vname.find("SiLU") != std::string::npos ||
           vname.find("Binary") != std::string::npos)
+        continue;
+      // Row-major [N, K] variants need weights in their own layout; this
+      // sweep only builds the transposed one.
+      if (MatMulOpNode::isQ8RowMajorVariant(vi))
         continue;
 
       auto r = time_op(

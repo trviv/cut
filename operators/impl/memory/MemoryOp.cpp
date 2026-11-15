@@ -143,9 +143,26 @@ EmbeddingColOpNode::EmbeddingColOpNode(TensorStore &store,
         "embeddingCol: matrix must be 2D [dim, vocab]");
   }
 
-  embDim_ = mShape[0];
-  vocabStride_ = (mShape[1] + 3) & ~3u;
-  scaleStride_ = sShape.size() == 2 ? ((sShape[1] + 3) & ~3u) : vocabStride_;
+  // Int8 row-major [vocab, dim] with [vocab, dim/32] scales, vs the default
+  // [dim, vocab] with [dim/32, vocab]. Distinguished by the scales shape.
+  const bool rowMajor = mBuf.getDtype() == DataType::Int8 &&
+                        sShape.size() == 2 && sShape[0] == mShape[0] &&
+                        sShape[1] == (mShape[1] + 31u) / 32u &&
+                        sShape[1] != mShape[1];
+  auto align4 = [](uint32_t v) { return (v + 3u) & ~3u; };
+  if (rowMajor) {
+    embDim_ = mShape[1];
+    elemStrideD_ = 1;
+    elemStrideT_ = align4(mShape[1]);
+    scaleStrideD_ = 1;
+    scaleStrideT_ = align4(sShape[1]);
+  } else {
+    embDim_ = mShape[0];
+    elemStrideD_ = align4(mShape[1]);
+    elemStrideT_ = 1;
+    scaleStrideD_ = sShape.size() == 2 ? align4(sShape[1]) : elemStrideD_;
+    scaleStrideT_ = 1;
+  }
   outStride_ = (embDim_ + 3) & ~3u;
 
   numIndices_ = 1;
@@ -194,10 +211,13 @@ std::vector<uint8_t> EmbeddingColOpNode::pushConstants() const {
   struct PushConstants {
     uint32_t numIndices;
     uint32_t embDim;
-    uint32_t vocabStride;
-    uint32_t scaleStride;
+    uint32_t elemStrideD;
+    uint32_t elemStrideT;
+    uint32_t scaleStrideD;
+    uint32_t scaleStrideT;
     uint32_t outStride;
-  } pc{numIndices_, embDim_, vocabStride_, scaleStride_, outStride_};
+  } pc{numIndices_,  embDim_,       elemStrideD_, elemStrideT_,
+       scaleStrideD_, scaleStrideT_, outStride_};
   return toBytes(pc);
 }
 

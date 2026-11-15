@@ -745,6 +745,17 @@ static bool affineQ4Disabled() {
   return disabled;
 }
 
+// Q8_0 weights are kept in the GGUF-native row-major layout (values [N, K],
+// scales [N, K/32]) by default. The M=1 kernels read that layout with every
+// wave streaming whole contiguous rows, where the transposed [K, N] layout gave
+// each lane a different K row and wasted 3/4 of every 32-byte sector: on the
+// 3090 a 4096x14336 GEMV went from 212 to ~78 us. CUT_Q8_KN=1 restores the
+// transposed layout (and its kernels) for A/B comparisons.
+static bool q8TransposedLayout() {
+  static const bool kn = std::getenv("CUT_Q8_KN") != nullptr;
+  return kn;
+}
+
 // Types we requantize to Q8_0 at load (native float types stay fp16 —
 // requantizing them would lose precision; Q8_0/Q4_0 are native already).
 static bool isRequantizableToQ8(GGMLType t) {
@@ -858,8 +869,13 @@ WeightHandle LlamaModel::uploadFusedQ8(const GGUFReader &reader,
   auto gpuScales =
       runtime_->createTensor({totalRows, blocksK}, cut::DataType::Float16,
                              scales.data(), false, deviceId);
-  wh.qValues = opsAt(deviceId).transpose(gpuValues);
-  wh.qScales = opsAt(deviceId).transpose(gpuScales);
+  if (q8TransposedLayout()) {
+    wh.qValues = opsAt(deviceId).transpose(gpuValues);
+    wh.qScales = opsAt(deviceId).transpose(gpuScales);
+  } else {
+    wh.qValues = gpuValues;
+    wh.qScales = gpuScales;
+  }
   wh.qCols = K;
   wh.quantType = WeightHandle::QuantType::Q8_0;
   return wh;
@@ -998,10 +1014,11 @@ WeightHandle LlamaModel::uploadWeightMaybeQuantized(const GGUFReader &reader,
   }
 
   if (isQ8able(info.type)) {
-    // Upload Q8_0 weights in GGUF-native [N, K] layout, then GPU-transpose
-    // to [K, N] to match the matmul layout convention. Non-native quant
-    // types (Q5_0, K-quants, ...) are requantized to Q8_0 on the host so
-    // they stay on the quantized path instead of doubling to fp16
+    // Upload Q8_0 weights in their GGUF-native row-major [N, K] layout, which
+    // the matmul recognises from the shapes and the row-major kernels read
+    // directly (CUT_Q8_KN=1 GPU-transposes to [K, N] instead). Non-native
+    // quant types (Q5_0, K-quants, ...) are requantized to Q8_0 on the host
+    // so they stay on the quantized path instead of doubling to fp16
     // (CUT_NO_REQUANT=1 restores the fp16 path).
     auto q8 = readAsQ8(reader, name);
     uint32_t N = rows, K = cols;
@@ -1013,8 +1030,13 @@ WeightHandle LlamaModel::uploadWeightMaybeQuantized(const GGUFReader &reader,
     auto gpuScales =
         runtime_->createTensor({N, blocksK}, cut::DataType::Float16,
                                q8.scales.data(), false, deviceId);
-    wh.qValues = opsAt(deviceId).transpose(gpuValues);
-    wh.qScales = opsAt(deviceId).transpose(gpuScales);
+    if (q8TransposedLayout()) {
+      wh.qValues = opsAt(deviceId).transpose(gpuValues);
+      wh.qScales = opsAt(deviceId).transpose(gpuScales);
+    } else {
+      wh.qValues = gpuValues;
+      wh.qScales = gpuScales;
+    }
     wh.qCols = cols;
     wh.quantType = WeightHandle::QuantType::Q8_0;
     return wh;

@@ -160,6 +160,34 @@ static int selectStandardVariant(uint32_t M, uint32_t K, uint32_t N) {
   return kT8R4x4;
 }
 
+// The quantized cooperative-matrix kernels (Q8/Q4 CoopMatTiled) split their
+// 128 threads into four 32-lane subgroups by gl_SubgroupID, one per 16x16
+// sub-tile. On a wave64 device (RADV) there are only two, so rows 16-31 of
+// every 32x32 tile are never computed: prefill on the RX 9070 wrote zeros
+// there and generated garbage (MatMulQ8_MistralFFNShapes_BatchedVsPerRow).
+// Same rule as shouldUseCoopMat() for the float path.
+static bool quantCoopMatUsable(const DeviceCaps &caps) {
+  return caps.cooperativeMatrix && caps.subgroupSize == 32;
+}
+
+// Q8 variant index by name. Looked up rather than hard-coded so appending a
+// variant to shaders.json cannot silently re-point a selection.
+static int q8VariantIndex(const char *name) {
+  const std::string full = std::string("MatMulQ8") + name;
+  for (int i = 0; i < kMatMulQ8VariantCount; ++i) {
+    if (full == kMatMulQ8Variants[i].name)
+      return i;
+  }
+  throw std::runtime_error("matmul: no Q8 variant named " + full);
+}
+
+bool MatMulOpNode::isQ8RowMajorVariant(int spec) {
+  if (spec < 0 || spec >= kMatMulQ8VariantCount)
+    return false;
+  const std::string name = kMatMulQ8Variants[spec].name;
+  return name.size() > 2 && name.compare(name.size() - 2, 2, "NK") == 0;
+}
+
 // Helper: map QuantFormat to the base OperatorEnum
 static OperatorEnum matmulEnum(QuantFormat fmt) {
   switch (fmt) {
@@ -299,27 +327,46 @@ MatMulOpNode::MatMulOpNode(TensorStore &store,
     throw std::runtime_error("matmul: A must be 1D or 2D");
   }
 
-  // Validate B rows match K
-  if (shapePB[0] != K_) {
+  // Auto-detect the format and layout from shapes:
+  //   Q8:        B [K, N],   scales [K/32, N]   -> B.cols == scales.cols
+  //   Q8 NK:     B [N, K],   scales [N, K/32]   -> row-major (GGUF-native)
+  //   Q4:        B [K, N/2], scales [K/32, N]   -> B.cols * 2 == scales.cols
+  //   Q4 affine: B [K, N/2], scales [2*K/32, N] -> as Q4, twice the rows; the
+  //              lower half holds the per-block mins.
+  // Q8 and Q8 NK cannot be confused, even when N == K: the scales would have
+  // to be both [K/32, K] and [K, K/32].
+  const uint32_t blocksK = (K_ + 31u) / 32u;
+  const bool q8NK = shapePB[1] == K_ && shapeSB[0] == shapePB[0] &&
+                    shapeSB[1] == blocksK;
+  if (q8NK) {
+    if (K_ % 32u != 0) {
+      throw std::runtime_error(
+          "matmul: row-major Q8 weights need K % 32 == 0, got K=" +
+          std::to_string(K_));
+    }
+    if (dtypeB_ != DataType::Float16) {
+      throw std::runtime_error(
+          "matmul: row-major Q8 weights need Float16 scales");
+    }
+    format_ = QuantFormat::Q8;
+    q8RowMajor_ = true;
+    N_ = shapePB[0];
+  } else if (shapePB[0] != K_) {
     throw std::runtime_error("matmul: B rows (" + std::to_string(shapePB[0]) +
                              ") must match A cols (" + std::to_string(K_) +
                              ")");
   }
 
-  // Auto-detect Q4 vs Q8 from shapes:
-  //   Q8:        B [K, N],   scales [K/32, N]   -> B.cols == scales.cols
-  //   Q4:        B [K, N/2], scales [K/32, N]   -> B.cols * 2 == scales.cols
-  //   Q4 affine: B [K, N/2], scales [2*K/32, N] -> as Q4, twice the rows; the
-  //              lower half holds the per-block mins.
   uint32_t bCols = shapePB[1];
   uint32_t sCols = shapeSB[1];
-  if (bCols == sCols) {
+  if (q8RowMajor_) {
+    // Format and N already set above.
+  } else if (bCols == sCols) {
     format_ = QuantFormat::Q8;
     N_ = bCols;
   } else if (bCols * 2 == sCols) {
     format_ = QuantFormat::Q4;
     N_ = sCols;
-    const uint32_t blocksK = (K_ + 31u) / 32u;
     q4Affine_ = (shapeSB[0] == 2u * blocksK);
   } else {
     throw std::runtime_error(
@@ -332,6 +379,38 @@ MatMulOpNode::MatMulOpNode(TensorStore &store,
   op_ = matmulEnum(format_);
 
   autoSpec_ = !spec.has_value();
+  if (format_ == QuantFormat::Q8 && q8RowMajor_) {
+    // Row-major weights have their own three kernels; none of the [K, N]
+    // variants can read them, nor these the [K, N] layout.
+    static const int kGemvNK = q8VariantIndex("GemvNK");
+    static const int kVecNK = q8VariantIndex("VecT16R4x4NK");
+    static const int kCoopNK = q8VariantIndex("CoopMatTiledNK");
+    fusionFallbackSpec_ = (M_ == 1) ? kGemvNK : kVecNK;
+    if (spec.has_value()) {
+      if (!isQ8RowMajorVariant(static_cast<int>(*spec))) {
+        throw std::runtime_error(
+            std::string("matmul: variant ") +
+            getMatMulQ8VariantName(static_cast<int>(*spec)) +
+            " reads [K, N] Q8 weights, but these are row-major [N, K]");
+      }
+      spec_ = *spec;
+    } else if (M_ > 1 && quantCoopMatUsable(store.caps()) &&
+               dtypeB_ == DataType::Float16 && N_ % 32 == 0) {
+      spec_ = kCoopNK;
+    } else {
+      spec_ = fusionFallbackSpec_;
+    }
+    inputs_ = {a, packedB, scalesB};
+    output_ = store.createTensorEmpty(outputShape(), outputDtype());
+    return;
+  }
+  if (spec.has_value() && format_ == QuantFormat::Q8 &&
+      isQ8RowMajorVariant(static_cast<int>(*spec))) {
+    throw std::runtime_error(
+        std::string("matmul: variant ") +
+        getMatMulQ8VariantName(static_cast<int>(*spec)) +
+        " reads row-major [N, K] Q8 weights, but these are [K, N]");
+  }
   if (format_ == QuantFormat::Q8) {
     if (M_ == 1) {
       // GEMV: 8-col K-parallel variant with K-unroll x4 (index 4)
@@ -361,12 +440,13 @@ MatMulOpNode::MatMulOpNode(TensorStore &store,
   if (spec.has_value()) {
     spec_ = *spec;
   } else if (format_ == QuantFormat::Q8 && M_ > 1 &&
-             store.caps().cooperativeMatrix && dtypeB_ == DataType::Float16 &&
+             quantCoopMatUsable(store.caps()) && dtypeB_ == DataType::Float16 &&
              K_ % 16 == 0 && N_ % 32 == 0) {
     // CoopMat: dequant B→fp16 in shared memory, tensor core compute (best)
-    spec_ = kMatMulQ8VariantCount - 1; // CoopMatTiled (last Q8 variant)
+    static const int kCoop = q8VariantIndex("CoopMatTiled");
+    spec_ = kCoop;
   } else if (format_ == QuantFormat::Q4 && M_ > 1 &&
-             store.caps().cooperativeMatrix && dtypeB_ == DataType::Float16 &&
+             quantCoopMatUsable(store.caps()) && dtypeB_ == DataType::Float16 &&
              K_ % 16 == 0 && N_ % 32 == 0) {
     // Same deal for Q4: unpack nibbles -> fp16 in shared memory, tensor cores.
     // Without this a Q4 weight falls to the scalar tiled variant and prefill
@@ -530,10 +610,12 @@ std::vector<uint8_t> MatMulOpNode::pushConstants() const {
     } pc{M_, K_, N_, strideA, strideBNpacked, strideC, scaleStride};
     return toBytes(pc);
   }
-  // Q8
-  uint32_t strideBN = (N_ + 3) & ~3u;
+  // Q8. For row-major [N, K] weights the two B strides are ROW strides: bytes
+  // per weight row (K, already a multiple of 32) and fp16 elements per scales
+  // row (K/32, padded to 4 like every innermost dimension).
+  uint32_t strideBN = q8RowMajor_ ? K_ : ((N_ + 3) & ~3u);
   uint32_t strideC = (N_ + 3) & ~3u;
-  uint32_t scaleStride = (N_ + 3) & ~3u;
+  uint32_t scaleStride = q8RowMajor_ ? (((K_ / 32u) + 3) & ~3u) : ((N_ + 3) & ~3u);
   struct PushConstants {
     uint32_t M, K, N, strideA, strideBN, strideC, scaleStride;
   } pc{M_, K_, N_, strideA, strideBN, strideC, scaleStride};

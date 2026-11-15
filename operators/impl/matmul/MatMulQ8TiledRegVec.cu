@@ -8,6 +8,9 @@
 #ifndef TN
 #define TN 4
 #endif
+#ifndef Q8_NK
+#define Q8_NK 0   // 1 = row-major [N, K] weights (see MatMulQ8Common.cuh)
+#endif
 #include "MatMulQ8Common.cuh"
 
 extern "C" __global__ void cut_main(const CUT_VEC_DTYPE_INPUT1* __restrict__ dataA,
@@ -63,6 +66,23 @@ extern "C" __global__ void cut_main(const CUT_VEC_DTYPE_INPUT1* __restrict__ dat
             tileA[tileA_row][tileA_col + 2] = vA[2];
             tileA[tileA_row][tileA_col + 3] = vA[3];
 
+#if Q8_NK
+            {
+                uint nB = tid >> 2;
+                uint kq = (tid & 3u) << 2;
+                uint gB_n = blockColStart + nB;
+                uint gB_k = tileKStart + kq;
+                uint packed = packedB[(gB_n * pc.strideBN + gB_k) >> 2];
+                float b0, b1, b2, b3;
+                cut_unpackB4(packed, b0, b1, b2, b3);
+                uint si = gB_n * pc.scaleStride + (gB_k >> 5);
+                float s = float(scalesB[si >> 2][si & 3]);
+                tileB[kq + 0][nB] = b0 * s;
+                tileB[kq + 1][nB] = b1 * s;
+                tileB[kq + 2][nB] = b2 * s;
+                tileB[kq + 3][nB] = b3 * s;
+            }
+#else
             {
                 uint gB_k = tileKStart + tileB_row;
                 uint gB_n = blockColStart + tileB_col;
@@ -81,6 +101,7 @@ extern "C" __global__ void cut_main(const CUT_VEC_DTYPE_INPUT1* __restrict__ dat
                 tileB[tileB_row][tileB_col + 2] = b2 * s2;
                 tileB[tileB_row][tileB_col + 3] = b3 * s3;
             }
+#endif
 
             __syncthreads();
 
@@ -178,11 +199,36 @@ extern "C" __global__ void cut_main(const CUT_VEC_DTYPE_INPUT1* __restrict__ dat
                 tileA[localRow + m * TILE_SIZE][localCol] =
                     cut_loadA(dataA, pc, blockRowStart + localRow + m * TILE_SIZE, tileKStart + localCol);
             }
+#if Q8_NK
+            // See the .shader: a partial-M tile still takes the cooperative
+            // row-major B load when it is full in N and K.
+            if (fullN && tileKStart + TILE_SIZE <= pc.K) {
+                uint nB = tid >> 2;
+                uint kq = (tid & 3u) << 2;
+                uint gB_n = blockColStart + nB;
+                uint gB_k = tileKStart + kq;
+                float b0, b1, b2, b3;
+                cut_unpackB4(packedB[(gB_n * pc.strideBN + gB_k) >> 2], b0, b1, b2, b3);
+                uint si = gB_n * pc.scaleStride + (gB_k >> 5);
+                float s = float(scalesB[si >> 2][si & 3]);
+                tileB[kq + 0][nB] = b0 * s;
+                tileB[kq + 1][nB] = b1 * s;
+                tileB[kq + 2][nB] = b2 * s;
+                tileB[kq + 3][nB] = b3 * s;
+            } else {
+                #pragma unroll
+                for (uint n = 0; n < TN; n++) {
+                    tileB[localRow][localCol + n * TILE_SIZE] =
+                        cut_loadB(packedB, scalesB, pc, tileKStart + localRow, blockColStart + localCol + n * TILE_SIZE);
+                }
+            }
+#else
             #pragma unroll
             for (uint n = 0; n < TN; n++) {
                 tileB[localRow][localCol + n * TILE_SIZE] =
                     cut_loadB(packedB, scalesB, pc, tileKStart + localRow, blockColStart + localCol + n * TILE_SIZE);
             }
+#endif
 
             __syncthreads();
 

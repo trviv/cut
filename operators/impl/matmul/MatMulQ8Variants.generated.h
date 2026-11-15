@@ -17,7 +17,7 @@ struct MatMulQ8VariantInfo {
     const char* description;
 };
 
-inline constexpr int kMatMulQ8VariantCount = 8;
+inline constexpr int kMatMulQ8VariantCount = 11;
 inline constexpr int kMatMulQ8DefaultVariant = 2;
 
 inline constexpr MatMulQ8VariantInfo kMatMulQ8Variants[kMatMulQ8VariantCount] = {
@@ -29,6 +29,9 @@ inline constexpr MatMulQ8VariantInfo kMatMulQ8Variants[kMatMulQ8VariantCount] = 
     {"MatMulQ8GemvDot", 32, 1, 1, 4, "Q8 GEMV dotPacked4x8EXT (on-the-fly A quantization)"},
     {"MatMulQ8TiledDot", 256, 1, 32, 64, "Q8 TiledDot dotPacked4x8EXT (on-the-fly A quant, int8 shmem B)"},
     {"MatMulQ8CoopMatTiled", 128, 1, 32, 32, "Q8 CoopMat 2x2 Tiled (dequant B→fp16, tensor core)"},
+    {"MatMulQ8GemvNK", 32, 4, 1, 4, "Q8 GEMV over row-major [N,K] weights (M=1, one row per wave, coalesced along K)"},
+    {"MatMulQ8VecT16R4x4NK", 16, 16, 64, 64, "Q8 Vec4 T16 R4x4 over row-major [N,K] weights"},
+    {"MatMulQ8CoopMatTiledNK", 128, 1, 32, 32, "Q8 CoopMat 2x2 Tiled over row-major [N,K] weights (dequant B→fp16, tensor core)"},
 };
 
 // Forward declarations (defined in CompiledShaders.cpp)
@@ -40,6 +43,9 @@ std::optional<std::vector<uint32_t>> compiledMatMulQ8GemvKPar8(DataType input1, 
 std::optional<std::vector<uint32_t>> compiledMatMulQ8GemvDot(DataType input1, DataType scales, DataType output);
 std::optional<std::vector<uint32_t>> compiledMatMulQ8TiledDot(DataType input1, DataType scales, DataType output);
 std::optional<std::vector<uint32_t>> compiledMatMulQ8CoopMatTiled(DataType input1, DataType scales, DataType output);
+std::optional<std::vector<uint32_t>> compiledMatMulQ8GemvNK(DataType input1, DataType scales, DataType output);
+std::optional<std::vector<uint32_t>> compiledMatMulQ8VecT16R4x4NK(DataType input1, DataType scales, DataType output);
+std::optional<std::vector<uint32_t>> compiledMatMulQ8CoopMatTiledNK(DataType input1, DataType scales, DataType output);
 
 using CompiledMatMulQ8Fn = std::optional<std::vector<uint32_t>> (*)(DataType, DataType, DataType);
 
@@ -52,6 +58,9 @@ inline const CompiledMatMulQ8Fn kMatMulQ8CompiledFns[kMatMulQ8VariantCount] = {
     compiledMatMulQ8GemvDot,
     compiledMatMulQ8TiledDot,
     compiledMatMulQ8CoopMatTiled,
+    compiledMatMulQ8GemvNK,
+    compiledMatMulQ8VecT16R4x4NK,
+    compiledMatMulQ8CoopMatTiledNK,
 };
 
 /// Returns compiled SPIR-V for a matmulq8 variant by index.
