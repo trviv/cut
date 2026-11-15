@@ -27,14 +27,31 @@ VulkanCompute::VulkanCompute(const std::shared_ptr<VulkanInstance> &instance,
   queueCreateInfo.queueCount = 1;
   queueCreateInfo.pQueuePriorities = &queuePriority;
 
+  // Optional integer features, enabled only where supported. Shaders compiled
+  // from OpenCL C (e.g. by clspv) commonly declare the Int8/Int64 capabilities.
+  VkPhysicalDeviceFeatures supportedFeatures = {};
+  vkGetPhysicalDeviceFeatures(physicalDevice, &supportedFeatures);
+
+  VkPhysicalDeviceShaderFloat16Int8Features supportedFloat16Int8 = {};
+  supportedFloat16Int8.sType =
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES;
+  {
+    VkPhysicalDeviceFeatures2 query = {};
+    query.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+    query.pNext = &supportedFloat16Int8;
+    vkGetPhysicalDeviceFeatures2(physicalDevice, &query);
+  }
+
   VkPhysicalDeviceFeatures deviceFeatures = {};
   deviceFeatures.shaderInt16 = VK_TRUE;
+  deviceFeatures.shaderInt64 = supportedFeatures.shaderInt64;
 
   // Enable 16-bit storage and shader float16 for Float16 support
   VkPhysicalDeviceShaderFloat16Int8Features featuresFloat16Int8 = {};
   featuresFloat16Int8.sType =
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES;
   featuresFloat16Int8.shaderFloat16 = VK_TRUE;
+  featuresFloat16Int8.shaderInt8 = supportedFloat16Int8.shaderInt8;
 
   VkPhysicalDevice16BitStorageFeatures features16bit = {};
   features16bit.sType =

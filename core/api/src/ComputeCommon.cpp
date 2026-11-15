@@ -5,6 +5,7 @@
 #include <cstring>
 #include <fstream>
 #include <string>
+#include <functional>
 #include <unordered_map>
 
 #include <shaderc/shaderc.h>
@@ -436,7 +437,21 @@ ShaderReflection reflectSpirvBindings(const std::vector<uint32_t> &spirvCode) {
   }
 
   // Helper lambda to calculate struct size from member offsets and sizes
-  auto calculateStructSize = [&](uint32_t structId) -> uint32_t {
+  // Size of a member type: scalars/vectors/matrices from idToTypeSize, nested
+  // structs recursively (e.g. clspv wraps all POD kernel arguments in an
+  // inner struct inside the push-constant block). Unknown types default to 4.
+  std::function<uint32_t(uint32_t)> calculateStructSize;
+  auto memberTypeSize = [&](uint32_t typeId) -> uint32_t {
+    if (idToTypeSize.count(typeId) > 0) {
+      return idToTypeSize[typeId];
+    }
+    if (structMembers.count(typeId) > 0) {
+      return calculateStructSize(typeId);
+    }
+    return 4;
+  };
+
+  calculateStructSize = [&](uint32_t structId) -> uint32_t {
     if (structMembers.count(structId) == 0) {
       return 0;
     }
@@ -462,13 +477,7 @@ ShaderReflection reflectSpirvBindings(const std::vector<uint32_t> &spirvCode) {
 
       // Get size of the last member
       if (lastMemberIndex < members.size()) {
-        uint32_t lastMemberType = members[lastMemberIndex];
-        if (idToTypeSize.count(lastMemberType) > 0) {
-          lastMemberSize = idToTypeSize[lastMemberType];
-        } else {
-          // Default to 4 bytes if unknown
-          lastMemberSize = 4;
-        }
+        lastMemberSize = memberTypeSize(members[lastMemberIndex]);
       }
 
       return maxOffset + lastMemberSize;
@@ -477,11 +486,7 @@ ShaderReflection reflectSpirvBindings(const std::vector<uint32_t> &spirvCode) {
     // Fallback: sum up member sizes
     uint32_t totalSize = 0;
     for (uint32_t memberType : members) {
-      if (idToTypeSize.count(memberType) > 0) {
-        totalSize += idToTypeSize[memberType];
-      } else {
-        totalSize += 4; // Default
-      }
+      totalSize += memberTypeSize(memberType);
     }
     return totalSize;
   };
