@@ -397,6 +397,46 @@ private:
   float eps_;
 };
 
+/// Split-K ("flash-decoding") single-token attention: AttentionSplitOpNode
+/// scores kNumSplits run-time-sized chunks of each head's cache in parallel,
+/// AttentionCombineOpNode merges them. Same semantics as AttentionOpNode
+/// (reads seqLen from runtimeParams[1], so cached command buffers stay valid).
+class AttentionSplitOpNode : public OpNode {
+public:
+  static constexpr uint32_t kNumSplits = 8;
+  AttentionSplitOpNode(TensorStore &store, const Tensor &q, const Tensor &kCache,
+                       const Tensor &vCache, const Tensor &runtimeParams,
+                       uint32_t nHeads, uint32_t nKvHeads, uint32_t headDim);
+  DataType outputDtype() const override { return DataType::Float32; }
+  std::optional<std::vector<uint32_t>> shader() const override;
+  size_t shaderKey() const override;
+  std::vector<uint32_t> outputShape() const override;
+  ThreadSize dispatchSize() const override;
+  std::vector<uint8_t> pushConstants() const override;
+  std::string displayName() const override { return "AttentionSplit"; }
+
+private:
+  DataType cacheDtype_;
+  uint32_t nHeads_, nKvHeads_, headDim_, alignedKvDim_;
+};
+
+class AttentionCombineOpNode : public OpNode {
+public:
+  AttentionCombineOpNode(TensorStore &store, const Tensor &partial,
+                         uint32_t nHeads, uint32_t headDim,
+                         const Tensor &preallocOutput = {});
+  DataType outputDtype() const override { return DataType::Float32; }
+  std::optional<std::vector<uint32_t>> shader() const override;
+  size_t shaderKey() const override { return shaderKeyWith(11); }
+  std::vector<uint32_t> outputShape() const override { return {nHeads_ * headDim_}; }
+  ThreadSize dispatchSize() const override { return {nHeads_ * 256, 1, 1}; }
+  std::vector<uint8_t> pushConstants() const override;
+  std::string displayName() const override { return "AttentionCombine"; }
+
+private:
+  uint32_t nHeads_, headDim_;
+};
+
 /// Gated DeltaNet prefill path (N >= GatedDeltaNetOpNode's fused path's
 /// sweet spot): GdnPrep normalizes q/k for all tokens, GdnScan runs the
 /// recurrence without block synchronization (4 lanes per state column),

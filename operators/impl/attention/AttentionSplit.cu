@@ -1,0 +1,82 @@
+// Native CUDA counterpart of AttentionSplit.shader — keep semantics in lockstep.
+// Split-K ("flash-decoding") decode attention, pass 1 of 2: block (h, s) scores
+// chunk s of head h's cached positions (chunk sized at run time from seqLen)
+// and writes { max m, sum exp(score - m), sum exp(score - m) * V } for
+// AttentionCombine.
+//
+// NOTE: the Float32 and Int8-free variants follow Attention.cu: branch only on
+// CUT_DTYPE_INPUT_IS_HALF (via cut_kv_t), never on other dtype macros.
+#include "ComputeOpsShared.h"
+#include "AttentionCommon.cuh"
+
+#define NSPLIT 8
+#define MAX_CHUNK 256
+
+struct PushConstants {
+    uint nHeads;
+    uint headDim;
+    uint alignedKvDim;
+    uint nRep;
+    float scale;
+};
+
+extern "C" __global__ void cut_main(const float* __restrict__ query,
+                                    const cut_kv_t* __restrict__ kCache,
+                                    const cut_kv_t* __restrict__ vCache,
+                                    const uint* __restrict__ runtimeParams,
+                                    float* __restrict__ partial,
+                                    PushConstants pc) {
+    __shared__ float sharedQ[CUT_ATTN_WG];
+    __shared__ float sharedScores[MAX_CHUNK];
+    __shared__ float red[CUT_ATTN_NWARPS];
+
+    const uint tid = threadIdx.x;
+    const uint h = blockIdx.x / NSPLIT;
+    const uint split = blockIdx.x % NSPLIT;
+    const uint kvH = h / pc.nRep;
+    const uint seqLen = runtimeParams[1];
+    const uint chunk = (seqLen + NSPLIT - 1) / NSPLIT;
+    const uint t0 = split * chunk;
+    const uint t1 = min(t0 + chunk, seqLen);
+    const uint n = t1 > t0 ? t1 - t0 : 0u;
+    const size_t outBase = (size_t)(h * NSPLIT + split) * (pc.headDim + 2);
+
+    if (tid < pc.headDim) sharedQ[tid] = query[h * pc.headDim + tid];
+    __syncthreads();
+
+    const uint warp = tid >> 5, lane = tid & 31u;
+    for (uint i = warp; i < n; i += CUT_ATTN_NWARPS) {
+        const uint kBase = (t0 + i) * pc.alignedKvDim + kvH * pc.headDim;
+        float p = 0.0f;
+        for (uint d = lane; d < pc.headDim; d += 32u)
+            p += sharedQ[d] * cut_kv_load(kCache[kBase + d]);
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) p += __shfl_xor_sync(0xffffffffu, p, o);
+        if (lane == 0u) sharedScores[i] = p * pc.scale;
+    }
+    __syncthreads();
+
+    float localMax = -1e30f;
+    for (uint i = tid; i < n; i += CUT_ATTN_WG) localMax = fmaxf(localMax, sharedScores[i]);
+    const float m = cut_block_reduce_max(localMax, red, tid);
+
+    float localSum = 0.0f;
+    for (uint i = tid; i < n; i += CUT_ATTN_WG) {
+        const float e = __expf(sharedScores[i] - m);
+        sharedScores[i] = e;
+        localSum += e;
+    }
+    // Its barriers also publish the exp scores to the V pass below.
+    const float l = cut_block_reduce_sum(localSum, red, tid);
+
+    if (tid < pc.headDim) {
+        float acc = 0.0f;
+        for (uint i = 0; i < n; ++i)
+            acc += sharedScores[i] * cut_kv_load(vCache[(t0 + i) * pc.alignedKvDim + kvH * pc.headDim + tid]);
+        partial[outBase + 2 + tid] = acc;
+    }
+    if (tid == 0u) {
+        partial[outBase] = m;
+        partial[outBase + 1] = l;
+    }
+}

@@ -245,6 +245,34 @@
           }
         ]
       }
+    },
+    {
+      "name": "AttentionSplit",
+      "description": "Split-K (flash-decoding) decode attention pass 1: per-chunk max / sum / weighted V partials",
+      "dtype_slots": {
+        "combos": [
+          {
+            "input": "Float32",
+            "output": "Float32"
+          },
+          {
+            "input": "Float16",
+            "output": "Float16"
+          }
+        ]
+      }
+    },
+    {
+      "name": "AttentionCombine",
+      "description": "Split-K decode attention pass 2: merge the per-chunk partials",
+      "dtype_slots": {
+        "combos": [
+          {
+            "input": "Float32",
+            "output": "Float32"
+          }
+        ]
+      }
     }
   ]
 }

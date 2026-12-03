@@ -6260,6 +6260,65 @@ TEST_F(AttentionTest, SingleHeadBasic) {
   }
 }
 
+// Split-K decode attention against the CPU reference at the Qwen3.5 geometry
+// (16 query / 4 KV heads, head_dim 256), with a fp32 and a fp16 cache, from a
+// single position (most chunks empty) to the 2048-position maximum.
+TEST_F(AttentionTest, SplitK_MatchesCPU) {
+  const uint32_t nHeads = 16, nKvHeads = 4, headDim = 256, maxSeq = 2048;
+  const uint32_t dim = nHeads * headDim, kvDim = nKvHeads * headDim;
+  auto qData = generateTestData<float>(dim, 7);
+  auto kData = generateTestData<float>(maxSeq * kvDim, 8);
+  auto vData = generateTestData<float>(maxSeq * kvDim, 9);
+  // Round the cache through fp16 so both dtypes share one reference.
+  auto toHalf = [](float f) {
+    uint32_t bits;
+    std::memcpy(&bits, &f, sizeof(bits));
+    const uint32_t sign = bits >> 31;
+    const int32_t exp = static_cast<int32_t>((bits >> 23) & 0xff) - 127 + 15;
+    if (exp <= 0) return static_cast<uint16_t>(sign << 15);
+    return static_cast<uint16_t>((sign << 15) | (exp << 10) | ((bits >> 13) & 0x3ff));
+  };
+  auto toFloat = [](uint16_t h) {
+    const uint32_t sign = h >> 15, exp = (h >> 10) & 0x1f, mant = h & 0x3ff;
+    if (exp == 0) return 0.0f;
+    const uint32_t bits = (sign << 31) | ((exp + 127 - 15) << 23) | (mant << 13);
+    float f;
+    std::memcpy(&f, &bits, sizeof(f));
+    return f;
+  };
+  std::vector<uint16_t> kHalf(kData.size()), vHalf(vData.size());
+  for (size_t i = 0; i < kData.size(); ++i) {
+    kHalf[i] = toHalf(kData[i]);
+    kData[i] = toFloat(kHalf[i]);
+    vHalf[i] = toHalf(vData[i]);
+    vData[i] = toFloat(vHalf[i]);
+  }
+  auto q = runtime_->createTensor({dim}, DataType::Float32, qData.data());
+  auto k32 = runtime_->createTensor({maxSeq, kvDim}, DataType::Float32, kData.data());
+  auto v32 = runtime_->createTensor({maxSeq, kvDim}, DataType::Float32, vData.data());
+  auto k16 = runtime_->createTensor({maxSeq, kvDim}, DataType::Float16, kHalf.data());
+  auto v16 = runtime_->createTensor({maxSeq, kvDim}, DataType::Float16, vHalf.data());
+
+  for (uint32_t seqLen : {1u, 7u, 513u, 2048u}) {
+    uint32_t params[2] = {seqLen - 1, seqLen};
+    auto rp = runtime_->createTensor({2}, DataType::UInt32, params);
+    auto expected =
+        cpuAttention(qData, kData, vData, seqLen, headDim, nHeads, nKvHeads);
+    for (int half = 0; half < 2; ++half) {
+      auto out = runtime_->ops().attentionSplitK(q, half ? k16 : k32,
+                                                 half ? v16 : v32, rp, nHeads,
+                                                 nKvHeads, headDim);
+      runtime_->flush();
+      std::vector<float> got(dim);
+      runtime_->copyFromTensor(out, got.data(), dim * sizeof(float));
+      for (uint32_t i = 0; i < dim; ++i) {
+        ASSERT_NEAR(got[i], expected[i], 2e-3f)
+            << "seqLen=" << seqLen << " half=" << half << " i=" << i;
+      }
+    }
+  }
+}
+
 TEST_F(AttentionTest, MultiHeadGQA) {
   // 4 query heads, 2 KV heads (GQA with repeat=2)
   const uint32_t nHeads = 4, nKvHeads = 2, headDim = 8;

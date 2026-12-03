@@ -396,6 +396,18 @@ public:
                                    const Tensor &preallocOutput = {},
                                    std::optional<uint32_t> spec = {});
 
+  /// Single-token attention like attention(), split-K over the cache
+  /// ("flash-decoding": parallel chunk partials + a merge pass). Dispatches
+  /// immediately.
+  Tensor attentionSplitK(const Tensor &q,
+                         const Tensor &kCache,
+                         const Tensor &vCache,
+                         const Tensor &runtimeParams,
+                         uint32_t nHeads,
+                         uint32_t nKvHeads,
+                         uint32_t headDim,
+                         const Tensor &preallocOutput = {});
+
   // ===== Gated DeltaNet linear attention (Qwen3.5 / Qwen3-Next) =====
   // These dispatch immediately (they update recurrent state in place) and
   // read their inputs through explicit row strides / column offsets, so they

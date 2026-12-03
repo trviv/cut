@@ -24,5 +24,7 @@ std::optional<std::vector<uint32_t>> compiledGdnScan(DataType input, DataType ou
 std::optional<std::vector<uint32_t>> compiledGdnGatedNorm(DataType input, DataType output);
 std::optional<std::vector<uint32_t>> compiledSsmConvPar(DataType input, DataType output);
 std::optional<std::vector<uint32_t>> compiledSsmConvState(DataType input, DataType output);
+std::optional<std::vector<uint32_t>> compiledAttentionSplit(DataType input, DataType output);
+std::optional<std::vector<uint32_t>> compiledAttentionCombine(DataType input, DataType output);
 
 } // namespace cut

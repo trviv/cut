@@ -1214,6 +1214,26 @@ Tensor Operations::batchedAttentionReadCache(const Tensor &q,
   return out;
 }
 
+Tensor Operations::attentionSplitK(const Tensor &q,
+                                   const Tensor &kCache,
+                                   const Tensor &vCache,
+                                   const Tensor &runtimeParams,
+                                   uint32_t nHeads,
+                                   uint32_t nKvHeads,
+                                   uint32_t headDim,
+                                   const Tensor &preallocOutput) {
+  auto split = std::make_unique<AttentionSplitOpNode>(
+      *store_, q, kCache, vCache, runtimeParams, nHeads, nKvHeads, headDim);
+  Tensor partial = split->output();
+  dispatch(std::move(split));
+  barrier();
+  auto combine = std::make_unique<AttentionCombineOpNode>(
+      *store_, partial, nHeads, headDim, preallocOutput);
+  Tensor out = combine->output();
+  dispatch(std::move(combine));
+  return out;
+}
+
 Tensor Operations::ssmConv(const Tensor &x,
                            const Tensor &weight,
                            const Tensor &state,

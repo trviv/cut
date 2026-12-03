@@ -798,6 +798,74 @@ std::vector<uint8_t> GatedDeltaNetOpNode::pushConstants() const {
   return toBytes(pc);
 }
 
+// --- Split-K decode attention ---
+
+AttentionSplitOpNode::AttentionSplitOpNode(TensorStore &store, const Tensor &q,
+                                           const Tensor &kCache,
+                                           const Tensor &vCache,
+                                           const Tensor &runtimeParams,
+                                           uint32_t nHeads, uint32_t nKvHeads,
+                                           uint32_t headDim)
+    : OpNode(Attention, store), nHeads_(nHeads), nKvHeads_(nKvHeads),
+      headDim_(headDim) {
+  if (headDim > 256) {
+    throw std::runtime_error("AttentionSplit: headDim must be <= 256");
+  }
+  cacheDtype_ = store.getTensor(kCache).getDtype();
+  alignedKvDim_ = alignedTo4(nKvHeads * headDim);
+  inputs_ = {q, kCache, vCache, runtimeParams};
+  output_ = store.createTensorEmpty(outputShape(), DataType::Float32);
+}
+
+std::optional<std::vector<uint32_t>> AttentionSplitOpNode::shader() const {
+  return compiledAttentionSplit(cacheDtype_, cacheDtype_);
+}
+
+size_t AttentionSplitOpNode::shaderKey() const {
+  // One kernel per KV-cache dtype (the output is Float32 either way).
+  return shaderKeyWith(10) | ((static_cast<size_t>(cacheDtype_) & 0xF) << 56);
+}
+
+std::vector<uint32_t> AttentionSplitOpNode::outputShape() const {
+  return {nHeads_ * kNumSplits * (headDim_ + 2)};
+}
+
+ThreadSize AttentionSplitOpNode::dispatchSize() const {
+  return {nHeads_ * kNumSplits * 256, 1, 1};
+}
+
+std::vector<uint8_t> AttentionSplitOpNode::pushConstants() const {
+  struct {
+    uint32_t nHeads, headDim, alignedKvDim, nRep;
+    float scale;
+  } pc{nHeads_, headDim_, alignedKvDim_, nHeads_ / nKvHeads_,
+       1.0f / std::sqrt(static_cast<float>(headDim_))};
+  return toBytes(pc);
+}
+
+AttentionCombineOpNode::AttentionCombineOpNode(TensorStore &store,
+                                               const Tensor &partial,
+                                               uint32_t nHeads,
+                                               uint32_t headDim,
+                                               const Tensor &preallocOutput)
+    : OpNode(Attention, store), nHeads_(nHeads), headDim_(headDim) {
+  inputs_ = {partial};
+  output_ = preallocOutput
+                ? preallocOutput
+                : store.createTensorEmpty(outputShape(), DataType::Float32);
+}
+
+std::optional<std::vector<uint32_t>> AttentionCombineOpNode::shader() const {
+  return compiledAttentionCombine(DataType::Float32, DataType::Float32);
+}
+
+std::vector<uint8_t> AttentionCombineOpNode::pushConstants() const {
+  struct {
+    uint32_t headDim;
+  } pc{headDim_};
+  return toBytes(pc);
+}
+
 // --- Gated DeltaNet prefill stages ---
 
 GdnPrepOpNode::GdnPrepOpNode(TensorStore &store, const Tensor &qkv,
