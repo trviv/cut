@@ -178,7 +178,9 @@ function(generate_shader_source)
     string(REPLACE ";" "|" FUNC_DTYPE_STRS_STR "${FUNC_DTYPE_STRS}")
     string(REPLACE ";" "|" FUNC_SLOTS_STRS_STR "${FUNC_SLOTS_STRS}")
 
-    file(WRITE ${GENERATOR_SCRIPT} "
+    # file(CONFIGURE) rewrites the script only when its content changes, so it
+    # can be a dependency below without forcing a regeneration per configure.
+    file(CONFIGURE OUTPUT ${GENERATOR_SCRIPT} @ONLY CONTENT "
 # Generated script to embed shader SPIR-V into C++ source
 set(FUNC_NAMES_STR \"${FUNC_NAMES_STR}\")
 set(FUNC_DTYPE_STRS_STR \"${FUNC_DTYPE_STRS_STR}\")
@@ -276,11 +278,14 @@ file(APPEND \${OUTPUT_FILE} \"
 message(STATUS \"Generated CompiledShaders.cpp with \${NUM_FUNCS} shader function(s)\")
 ")
 
-    # Single custom command that generates the source file
+    # Single custom command that generates the source file. The generator
+    # script carries the function list, so it is a dependency too: otherwise
+    # adding or removing shader variants whose SPIR-V already exists (e.g. after
+    # switching branches) left CompiledShaders.cpp without them.
     add_custom_command(
         OUTPUT ${SHADERS_SOURCE_FILE}
         COMMAND ${CMAKE_COMMAND} -P ${GENERATOR_SCRIPT}
-        DEPENDS ${ALL_BINARIES}
+        DEPENDS ${ALL_BINARIES} ${GENERATOR_SCRIPT}
         COMMENT "Generating CompiledShaders.cpp with ${NUM_FUNCS} shader functions"
         VERBATIM
     )
