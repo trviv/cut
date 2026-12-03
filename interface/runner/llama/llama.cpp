@@ -2343,6 +2343,31 @@ int LlamaModel::prefill(const std::vector<int> &tokens) {
 }
 
 int LlamaModel::prefillBatched(const std::vector<int> &tokens) {
+  // Long prompts run in chunks: one batched pass records every layer's
+  // [N, *] intermediates into a single submission, so its memory grows with N
+  // (a 1500-token prompt overflowed 24 GB with a 9B model). Each chunk is
+  // submitted on its own; the KV cache and recurrent state carry over.
+  // CUT_PREFILL_CHUNK sets the chunk size (0 = never split).
+  static const uint32_t kChunk = [] {
+    const char *env = std::getenv("CUT_PREFILL_CHUNK");
+    return env ? static_cast<uint32_t>(std::strtoul(env, nullptr, 10)) : 512u;
+  }();
+  const uint32_t total = static_cast<uint32_t>(tokens.size());
+  if (kChunk == 0 || total <= kChunk)
+    return prefillBatchedChunk(tokens, 0, true);
+  int next = -1;
+  for (uint32_t start = 0; start < total; start += kChunk) {
+    const uint32_t count = std::min(kChunk, total - start);
+    std::vector<int> chunk(tokens.begin() + start,
+                           tokens.begin() + start + count);
+    next = prefillBatchedChunk(chunk, start, start + count == total);
+  }
+  return next;
+}
+
+int LlamaModel::prefillBatchedChunk(const std::vector<int> &tokens,
+                                    uint32_t posOffset,
+                                    bool lastChunk) {
   uint32_t N = static_cast<uint32_t>(tokens.size());
   uint32_t dim = config_.dim;
   uint32_t qdim = config_.n_heads * config_.head_dim;
@@ -2361,7 +2386,7 @@ int LlamaModel::prefillBatched(const std::vector<int> &tokens) {
 
   std::vector<uint32_t> positions(N);
   for (uint32_t i = 0; i < N; ++i)
-    positions[i] = i;
+    positions[i] = posOffset + i;
   std::vector<cut::ComputeHandle> posBufs(runtime_->deviceCount());
   for (uint32_t s : segmentStart_) {
     const size_t d = layerDevice_[s];
@@ -2521,6 +2546,13 @@ int LlamaModel::prefillBatched(const std::vector<int> &tokens) {
   }
 
   auto tAfterLayers = std::chrono::high_resolution_clock::now();
+
+  if (!lastChunk) {
+    // Intermediate chunk: no logits; submit so its buffers can be reused.
+    for (size_t d = 0; d < runtime_->deviceCount(); ++d)
+      runtime_->flushPendingCommands(d);
+    return -1;
+  }
 
   // 4. Logits on last row only
   //    Extract row N-1 from [N, dim] → [dim]

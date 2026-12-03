@@ -172,6 +172,12 @@ public:
   /// Gives ~10x prefill speedup on GPU.
   int prefillBatched(const std::vector<int> &tokens);
 
+  /// One chunk of prefillBatched: tokens at positions [posOffset,
+  /// posOffset + N); computes logits (and returns the argmax) only when
+  /// lastChunk, else returns -1.
+  int prefillBatchedChunk(const std::vector<int> &tokens, uint32_t posOffset,
+                          bool lastChunk);
+
   /// Autoregressive generation from prompt tokens.
   /// @param prompt_tokens Input token IDs.
   /// @param max_new_tokens Maximum tokens to generate.
