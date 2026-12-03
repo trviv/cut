@@ -246,6 +246,14 @@ public:
   void releaseLoadingResources();
 
   /**
+   * Waits for pending work on every device, then frees pooled (released,
+   * reusable) buffers down to keepBytes per device. Call between requests:
+   * the pool keys on exact sizes, so each new prompt length would otherwise
+   * leave its prefill intermediates pooled (up to a quarter of VRAM on CUDA).
+   */
+  void trimBufferCache(size_t keepBytes = 0);
+
+  /**
    * Flushes any pending GPU commands on a device.
    * Submits and waits for all batched operations to complete.
    */

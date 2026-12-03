@@ -77,6 +77,7 @@ public:
   }
   size_t bufferOffsetAlignment() const override;
   void releaseLoadingResources() override;
+  void trimBufferCache(size_t keepBytes) override;
 
   /// Constructs a CudaCompute instance bound to a selected device/context.
   explicit CudaCompute(CudaContextConfig config = {});

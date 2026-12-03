@@ -887,6 +887,10 @@ uint32_t VulkanCompute::maxSharedMemoryPerBlock() const {
   return deviceProperties_.limits.maxComputeSharedMemorySize;
 }
 
+void VulkanCompute::trimBufferCache(size_t keepBytes) {
+  containers_->bufferContainer.trimCache(keepBytes);
+}
+
 void VulkanCompute::releaseLoadingResources() {
   // Drain cached (freed but not destroyed) buffers — these are intermediates
   // from transpose ops etc. that were cached for potential reuse.

@@ -175,6 +175,14 @@ public:
   virtual void releaseLoadingResources() {}
 
   /**
+   * Free pooled device allocations (buffers released for reuse), least
+   * recently released first, until at most keepBytes stay pooled. The pool
+   * keys on exact sizes, so every distinct prompt length leaves its own set
+   * of prefill intermediates behind; callers trim between requests.
+   */
+  virtual void trimBufferCache(size_t keepBytes) { (void)keepBytes; }
+
+  /**
    * Flushes any pending batched host-to-device transfers.
    * Called automatically before compute submission and device-to-host reads.
    * Override in backends that batch staging buffer uploads.

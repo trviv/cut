@@ -324,6 +324,16 @@ CudaBufferContainer::tryAcquireCached(size_t alignedSize) {
   return cached;
 }
 
+void CudaBufferContainer::trimCache(size_t keepBytes) {
+  if (cachedBytes_ <= keepBytes) {
+    return;
+  }
+  CudaContextGuard guard(getContext());
+  while (!cacheLru_.empty() && cachedBytes_ > keepBytes) {
+    eraseCacheEntry(cacheLru_.begin());
+  }
+}
+
 void CudaBufferContainer::drainCache() {
   if (cacheLru_.empty()) {
     return;

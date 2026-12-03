@@ -85,6 +85,7 @@ public:
 
   /// Release buffer cache and staging memory after bulk loading.
   void releaseLoadingResources() override;
+  void trimBufferCache(size_t keepBytes) override;
 
   /// Constructs a VulkanCompute instance with the given Vulkan instance and
   /// configuration.

@@ -63,6 +63,10 @@ public:
   /// Free all cached device allocations.
   void drainCache();
 
+  /// Free cached allocations, least recently released first, until at most
+  /// keepBytes stay cached.
+  void trimCache(size_t keepBytes);
+
 private:
   size_t activeMemoryBytes_ = 0;
 

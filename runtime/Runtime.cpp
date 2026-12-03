@@ -189,6 +189,13 @@ void Runtime::releaseLoadingResources() {
   }
 }
 
+void Runtime::trimBufferCache(size_t keepBytes) {
+  for (size_t d = 0; d < devices_.size(); ++d) {
+    flushPendingCommands(d);
+    devices_[d].interface->trimBufferCache(keepBytes);
+  }
+}
+
 void Runtime::flush(size_t deviceId) {
   if (devices_.empty()) {
     return;

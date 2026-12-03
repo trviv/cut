@@ -638,6 +638,7 @@ int main(int argc, char *argv[]) {
     if (suppressing) {
       model.setStopTokensSuppressed(false); // leave factors clean
     }
+    model.releaseTransientBuffers();
     return {finishReason, gen.size(), full};
   };
 

@@ -224,6 +224,13 @@ public:
   /// (e.g. the server): call with true before the first tokens, false after.
   void setStopTokensSuppressed(bool suppressed);
 
+  /// Free the pooled prefill intermediates of the last request (keeping a
+  /// small pool for the decode-sized buffers). Call when a request is done:
+  /// the buffer pool keys on exact sizes, so without this every new prompt
+  /// length grows resident VRAM. generate() does it itself. CUT_KEEP_POOL=1
+  /// disables it.
+  void releaseTransientBuffers();
+
   /// Prefill: process all prompt tokens in one command buffer submission.
   /// Populates KV cache for all positions. Returns argmax of last token.
   int prefill(const std::vector<int> &tokens);

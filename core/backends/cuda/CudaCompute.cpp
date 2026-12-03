@@ -367,4 +367,8 @@ void CudaCompute::releaseLoadingResources() {
   containers_->bufferContainer.drainCache();
 }
 
+void CudaCompute::trimBufferCache(size_t keepBytes) {
+  containers_->bufferContainer.trimCache(keepBytes);
+}
+
 } // namespace cut

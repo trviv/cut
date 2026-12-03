@@ -61,6 +61,10 @@ public:
   /// Destroy all cached buffers, freeing GPU memory.
   void drainCache();
 
+  /// Destroy cached buffers, largest first, until at most keepBytes stay
+  /// cached.
+  void trimCache(size_t keepBytes);
+
 private:
   IF_VMA_ENABLED_THEN(VmaAllocator allocator_);
 

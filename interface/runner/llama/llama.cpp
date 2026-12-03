@@ -2100,6 +2100,9 @@ void LlamaModel::load(const std::string &gguf_path,
     // Warm the per-token forwardPrefill path (records cached prefill CB).
     forwardPrefill(dummy[0], 0);
     resetCache();
+    // Drop what loading pooled (upload temporaries, larger than the warmup
+    // set kept for the first request).
+    releaseTransientBuffers();
     auto t_warmup_end = std::chrono::high_resolution_clock::now();
     std::cout << "  Warmup (N=" << warmupN << "): "
               << std::chrono::duration<double, std::milli>(t_warmup_end - t_warmup_start).count()
@@ -3683,6 +3686,7 @@ GenerationResult LlamaModel::generate(const std::vector<int> &prompt_tokens,
     result.tokens = std::move(tokens);
     result.generatedTokens = generatedCount;
     result.generateMs = 0.0;
+    releaseTransientBuffers();
     return result;
   }
 
@@ -3726,7 +3730,18 @@ GenerationResult LlamaModel::generate(const std::vector<int> &prompt_tokens,
   result.tokens = std::move(tokens);
   result.generatedTokens =
       static_cast<int>(result.tokens.size()) - result.promptTokens;
+  releaseTransientBuffers();
   return result;
+}
+
+void LlamaModel::releaseTransientBuffers() {
+  static const bool keep = std::getenv("CUT_KEEP_POOL") != nullptr;
+  if (keep)
+    return;
+  // Decode's per-token buffers are a few MB and were released last, so a
+  // least-recently-released trim keeps them and frees the prefill sets.
+  constexpr size_t kKeepBytes = size_t{64} << 20;
+  runtime_->trimBufferCache(kKeepBytes);
 }
 
 // ============================================================================

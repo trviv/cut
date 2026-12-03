@@ -3,6 +3,8 @@
 
 #include <ComputeCommon.h>
 
+#include <iterator>
+
 namespace cut {
 
 VulkanCommandBufferContainer::VulkanCommandBufferContainer(
@@ -103,6 +105,15 @@ VulkanBufferContainer::tryAcquireCached(size_t alignedSize) {
     return cached;
   }
   return std::nullopt;
+}
+
+void VulkanBufferContainer::trimCache(size_t keepBytes) {
+  while (!bufferCache_.empty() && cachedBytes_ > keepBytes) {
+    auto it = std::prev(bufferCache_.end());
+    cachedBytes_ -= it->first;
+    destroyBufferGPU(it->second);
+    bufferCache_.erase(it);
+  }
 }
 
 void VulkanBufferContainer::drainCache() {
