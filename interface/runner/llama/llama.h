@@ -273,6 +273,7 @@ private:
 
   // Tokenizer type and BPE merge data
   std::string tokenizerModel_; // "llama" (SPM) or "gpt2" (BPE)
+  std::string tokenizerPre_;   // tokenizer.ggml.pre (BPE pre-tokenizer)
   std::vector<std::string> merges_;
   std::unordered_map<std::string, int> mergePriority_; // "a b" -> rank
   int bos_token_id_ = 1;

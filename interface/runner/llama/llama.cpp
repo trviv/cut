@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cctype>
 #include <climits>
 #include <cmath>
 #include <cstdio>
@@ -1180,11 +1181,19 @@ void LlamaModel::load(const std::string &gguf_path,
 
   // Tokenizer model type: "llama" (SentencePiece) or "gpt2" (BPE)
   tokenizerModel_ = meta.get_as<std::string>("tokenizer.ggml.model", "llama");
+  tokenizerPre_ = meta.get_as<std::string>("tokenizer.ggml.pre", "");
   bos_token_id_ =
       static_cast<int>(meta.get_as<uint32_t>("tokenizer.ggml.bos_token_id", 1));
   eos_token_id_ =
       static_cast<int>(meta.get_as<uint32_t>("tokenizer.ggml.eos_token_id", 2));
   addBosToken_ = meta.get_as<bool>("tokenizer.ggml.add_bos_token", true);
+  // A vocabulary without a BOS token (e.g. Qwen3.5 GGUFs carry no
+  // bos_token_id) must not get the default id 1 prepended: there it is an
+  // ordinary token ('"' in the Qwen vocab).
+  if (!meta.has("tokenizer.ggml.bos_token_id")) {
+    bos_token_id_ = -1;
+    addBosToken_ = false;
+  }
 
   if (meta.has("tokenizer.ggml.merges")) {
     merges_ = meta.get_as<std::vector<std::string>>("tokenizer.ggml.merges");
@@ -2938,10 +2947,286 @@ static std::vector<std::string> pretokenizeGPT2(const std::string &text) {
   return result;
 }
 
+// ---------------------------------------------------------------------------
+// Qwen3.5 pre-tokenizer: a direct matcher for the tokenizer.json regex
+//   (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}
+//   | ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
+// over Unicode codepoints. ASCII is classified exactly; above ASCII, range
+// tables cover whitespace, numbers (N*), combining marks (M*) and
+// punctuation/symbols/controls (P*, S*, C*), and every other codepoint is
+// treated as a letter. Exact for code and English text, close elsewhere.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+struct CpRange {
+  uint32_t lo, hi;
+};
+
+template <size_t N>
+bool inRanges(const CpRange (&table)[N], uint32_t cp) {
+  size_t lo = 0, hi = N;
+  while (lo < hi) {
+    size_t mid = (lo + hi) / 2;
+    if (cp > table[mid].hi)
+      lo = mid + 1;
+    else if (cp < table[mid].lo)
+      hi = mid;
+    else
+      return true;
+  }
+  return false;
+}
+
+// Sorted, non-overlapping. Unicode N* above ASCII.
+const CpRange kNumberRanges[] = {
+    {0xB2, 0xB3},       {0xB9, 0xB9},       {0xBC, 0xBE},
+    {0x660, 0x669},     {0x6F0, 0x6F9},     {0x7C0, 0x7C9},
+    {0x966, 0x96F},     {0x9E6, 0x9EF},     {0xA66, 0xA6F},
+    {0xAE6, 0xAEF},     {0xB66, 0xB6F},     {0xBE6, 0xBF2},
+    {0xC66, 0xC6F},     {0xCE6, 0xCEF},     {0xD66, 0xD78},
+    {0xE50, 0xE59},     {0xED0, 0xED9},     {0xF20, 0xF33},
+    {0x1040, 0x1049},   {0x1090, 0x1099},   {0x17E0, 0x17E9},
+    {0x1810, 0x1819},   {0x2070, 0x2070},   {0x2074, 0x2079},
+    {0x2080, 0x2089},   {0x2150, 0x2182},   {0x2185, 0x2189},
+    {0x2460, 0x249B},   {0x24EA, 0x24FF},   {0x2776, 0x2793},
+    {0x3007, 0x3007},   {0x3021, 0x3029},   {0x3038, 0x303A},
+    {0x3192, 0x3195},   {0x3220, 0x3229},   {0x3248, 0x324F},
+    {0x3251, 0x325F},   {0x3280, 0x3289},   {0x32B1, 0x32BF},
+    {0xFF10, 0xFF19},   {0x1D7CE, 0x1D7FF}, {0x1F100, 0x1F10C},
+};
+
+// Combining marks (Mn/Mc/Me), main scripts.
+const CpRange kMarkRanges[] = {
+    {0x300, 0x36F},     {0x483, 0x489},     {0x591, 0x5BD},
+    {0x5BF, 0x5BF},     {0x5C1, 0x5C2},     {0x5C4, 0x5C5},
+    {0x5C7, 0x5C7},     {0x610, 0x61A},     {0x64B, 0x65F},
+    {0x670, 0x670},     {0x6D6, 0x6DC},     {0x6DF, 0x6E4},
+    {0x6E7, 0x6E8},     {0x6EA, 0x6ED},     {0x711, 0x711},
+    {0x730, 0x74A},     {0x7A6, 0x7B0},     {0x7EB, 0x7F3},
+    {0x900, 0x903},     {0x93A, 0x93C},     {0x93E, 0x94F},
+    {0x951, 0x957},     {0x962, 0x963},     {0x981, 0x983},
+    {0x9BC, 0x9BC},     {0x9BE, 0x9CD},     {0x9D7, 0x9D7},
+    {0x9E2, 0x9E3},     {0xA01, 0xA03},     {0xA3C, 0xA51},
+    {0xA70, 0xA71},     {0xA75, 0xA75},     {0xA81, 0xA83},
+    {0xABC, 0xABC},     {0xABE, 0xACD},     {0xAE2, 0xAE3},
+    {0xB01, 0xB03},     {0xB3C, 0xB3C},     {0xB3E, 0xB57},
+    {0xB62, 0xB63},     {0xB82, 0xB82},     {0xBBE, 0xBCD},
+    {0xBD7, 0xBD7},     {0xC00, 0xC04},     {0xC3E, 0xC56},
+    {0xC62, 0xC63},     {0xC81, 0xC83},     {0xCBC, 0xCBC},
+    {0xCBE, 0xCD6},     {0xCE2, 0xCE3},     {0xD00, 0xD03},
+    {0xD3B, 0xD3C},     {0xD3E, 0xD4D},     {0xD57, 0xD57},
+    {0xD62, 0xD63},     {0xE31, 0xE31},     {0xE34, 0xE3A},
+    {0xE47, 0xE4E},     {0xEB1, 0xEB1},     {0xEB4, 0xEBC},
+    {0xEC8, 0xECD},     {0xF18, 0xF19},     {0xF35, 0xF35},
+    {0xF37, 0xF37},     {0xF39, 0xF39},     {0xF3E, 0xF3F},
+    {0xF71, 0xF84},     {0xF86, 0xF87},     {0xF8D, 0xFBC},
+    {0x102B, 0x103E},   {0x1056, 0x1059},   {0x135D, 0x135F},
+    {0x1712, 0x1714},   {0x17B4, 0x17D3},   {0x180B, 0x180D},
+    {0x1AB0, 0x1AFF},   {0x1B00, 0x1B04},   {0x1B34, 0x1B44},
+    {0x1DC0, 0x1DFF},   {0x20D0, 0x20F0},   {0x2CEF, 0x2CF1},
+    {0x2DE0, 0x2DFF},   {0x302A, 0x302F},   {0x3099, 0x309A},
+    {0xA66F, 0xA672},   {0xA674, 0xA67D},   {0xA69E, 0xA69F},
+    {0xA6F0, 0xA6F1},   {0xFB1E, 0xFB1E},   {0xFE00, 0xFE0F},
+    {0xFE20, 0xFE2F},   {0xE0100, 0xE01EF},
+};
+
+// Punctuation, symbols and controls (P*, S*, C*) above ASCII, excluding the
+// whitespace handled separately.
+const CpRange kOtherRanges[] = {
+    {0x80, 0x84},       {0x86, 0x9F},       {0xA1, 0xA9},
+    {0xAB, 0xB1},       {0xB4, 0xB4},       {0xB6, 0xB8},
+    {0xBB, 0xBB},       {0xBF, 0xBF},       {0xD7, 0xD7},
+    {0xF7, 0xF7},       {0x2C2, 0x2C5},     {0x2D2, 0x2DF},
+    {0x2E5, 0x2EB},     {0x2ED, 0x2ED},     {0x2EF, 0x2FF},
+    {0x375, 0x375},     {0x37E, 0x37E},     {0x384, 0x385},
+    {0x387, 0x387},     {0x3F6, 0x3F6},     {0x482, 0x482},
+    {0x55A, 0x55F},     {0x589, 0x58A},     {0x58D, 0x58F},
+    {0x5BE, 0x5BE},     {0x5C0, 0x5C0},     {0x5C3, 0x5C3},
+    {0x5C6, 0x5C6},     {0x5F3, 0x5F4},     {0x600, 0x60F},
+    {0x61B, 0x61F},     {0x66A, 0x66D},     {0x6D4, 0x6D4},
+    {0x6DD, 0x6DE},     {0x6E9, 0x6E9},     {0x6FD, 0x6FE},
+    {0x700, 0x70F},     {0x964, 0x965},     {0x970, 0x970},
+    {0xE3F, 0xE3F},     {0xE4F, 0xE4F},     {0xE5A, 0xE5B},
+    {0x10FB, 0x10FB},   {0x1360, 0x1368},   {0x166D, 0x166E},
+    {0x169B, 0x169C},   {0x16EB, 0x16ED},   {0x17D4, 0x17DB},
+    {0x1800, 0x180A},   {0x180E, 0x180E},   {0x200B, 0x200F},
+    {0x2010, 0x2027},   {0x202A, 0x202E},   {0x2030, 0x205E},
+    {0x2060, 0x206F},   {0x207A, 0x207E},   {0x208A, 0x208E},
+    {0x20A0, 0x20CF},   {0x2100, 0x2101},   {0x2103, 0x2106},
+    {0x2108, 0x2109},   {0x2114, 0x2114},   {0x2116, 0x2118},
+    {0x211E, 0x2123},   {0x2125, 0x2125},   {0x2127, 0x2127},
+    {0x2129, 0x2129},   {0x212E, 0x212E},   {0x213A, 0x213B},
+    {0x2140, 0x2144},   {0x214A, 0x214D},   {0x214F, 0x214F},
+    {0x218A, 0x218B},   {0x2190, 0x245F},   {0x249C, 0x24E9},
+    {0x2500, 0x2775},   {0x2794, 0x2BFF},   {0x2CE5, 0x2CEA},
+    {0x2CF9, 0x2CFF},   {0x2E00, 0x2FFF},   {0x3001, 0x3004},
+    {0x3008, 0x3020},   {0x3030, 0x3030},   {0x3036, 0x3037},
+    {0x303D, 0x303F},   {0x309B, 0x309C},   {0x30A0, 0x30A0},
+    {0x30FB, 0x30FB},   {0x3190, 0x3191},   {0x3196, 0x319F},
+    {0x31C0, 0x31E3},   {0x3200, 0x321E},   {0x322A, 0x3247},
+    {0x3250, 0x3250},   {0x3260, 0x327F},   {0x328A, 0x32B0},
+    {0x32C0, 0x33FF},   {0x4DC0, 0x4DFF},   {0xA490, 0xA4C6},
+    {0xA4FE, 0xA4FF},   {0xA60D, 0xA60F},   {0xA673, 0xA673},
+    {0xA67E, 0xA67E},   {0xA6F2, 0xA6F7},   {0xA700, 0xA716},
+    {0xA720, 0xA721},   {0xA789, 0xA78A},   {0xA828, 0xA82B},
+    {0xA874, 0xA877},   {0xA8CE, 0xA8CF},   {0xD800, 0xF8FF},
+    {0xFB29, 0xFB29},   {0xFD3E, 0xFD3F},   {0xFDFC, 0xFDFD},
+    {0xFE10, 0xFE19},   {0xFE30, 0xFE6B},   {0xFEFF, 0xFEFF},
+    {0xFF01, 0xFF0F},   {0xFF1A, 0xFF20},   {0xFF3B, 0xFF40},
+    {0xFF5B, 0xFF65},   {0xFFE0, 0xFFEE},   {0xFFF9, 0xFFFD},
+    {0x1F000, 0x1FBFF}, {0xE0000, 0xE007F}, {0xF0000, 0x10FFFF},
+};
+
+enum class CpClass { Letter, Mark, Number, Space, Other };
+
+CpClass classifyCodepoint(uint32_t cp) {
+  if (cp < 0x80) {
+    if ((cp >= 'a' && cp <= 'z') || (cp >= 'A' && cp <= 'Z'))
+      return CpClass::Letter;
+    if (cp >= '0' && cp <= '9')
+      return CpClass::Number;
+    if (cp == ' ' || (cp >= 0x09 && cp <= 0x0D))
+      return CpClass::Space;
+    return CpClass::Other;
+  }
+  if (cp == 0x85 || cp == 0xA0 || cp == 0x1680 ||
+      (cp >= 0x2000 && cp <= 0x200A) || cp == 0x2028 || cp == 0x2029 ||
+      cp == 0x202F || cp == 0x205F || cp == 0x3000)
+    return CpClass::Space;
+  if (inRanges(kNumberRanges, cp))
+    return CpClass::Number;
+  if (inRanges(kMarkRanges, cp))
+    return CpClass::Mark;
+  if (inRanges(kOtherRanges, cp))
+    return CpClass::Other;
+  return CpClass::Letter;
+}
+
+// Decode UTF-8 into codepoints with their byte offsets (offsets has one
+// extra end entry). Invalid bytes decode as U+FFFD-like "other" units of one
+// byte so every input byte still lands in exactly one pre-token.
+void decodeUtf8(const std::string &s, std::vector<uint32_t> &cps,
+                std::vector<size_t> &offsets) {
+  size_t i = 0;
+  while (i < s.size()) {
+    const uint8_t b = static_cast<uint8_t>(s[i]);
+    size_t n = b < 0x80 ? 1 : (b >> 5) == 0x6 ? 2 : (b >> 4) == 0xE ? 3
+                                              : (b >> 3) == 0x1E ? 4 : 0;
+    uint32_t cp = 0xFFFD;
+    if (n == 0 || i + n > s.size()) {
+      n = 1;
+    } else if (n == 1) {
+      cp = b;
+    } else {
+      cp = b & (0x7F >> n);
+      bool ok = true;
+      for (size_t k = 1; k < n; ++k) {
+        const uint8_t c = static_cast<uint8_t>(s[i + k]);
+        ok = ok && (c & 0xC0) == 0x80;
+        cp = (cp << 6) | (c & 0x3F);
+      }
+      if (!ok) {
+        n = 1;
+        cp = 0xFFFD;
+      }
+    }
+    cps.push_back(cp);
+    offsets.push_back(i);
+    i += n;
+  }
+  offsets.push_back(s.size());
+}
+
+std::vector<std::string> pretokenizeQwen35(const std::string &text) {
+  std::vector<uint32_t> cps;
+  std::vector<size_t> off;
+  decodeUtf8(text, cps, off);
+  const size_t n = cps.size();
+  std::vector<CpClass> cls(n);
+  for (size_t i = 0; i < n; ++i)
+    cls[i] = classifyCodepoint(cps[i]);
+  auto isLM = [&](size_t i) {
+    return cls[i] == CpClass::Letter || cls[i] == CpClass::Mark;
+  };
+  auto isNl = [&](size_t i) { return cps[i] == '\r' || cps[i] == '\n'; };
+  auto lower = [&](size_t i) {
+    return cps[i] < 0x80 ? static_cast<uint32_t>(std::tolower(cps[i])) : cps[i];
+  };
+
+  std::vector<std::string> out;
+  size_t i = 0;
+  while (i < n) {
+    size_t end = 0;
+    // (?i:'s|'t|'re|'ve|'m|'ll|'d)
+    if (cps[i] == '\'' && i + 1 < n) {
+      const uint32_t a = lower(i + 1);
+      const uint32_t b = i + 2 < n ? lower(i + 2) : 0;
+      if (a == 's' || a == 't' || a == 'm' || a == 'd')
+        end = i + 2;
+      else if ((a == 'r' && b == 'e') || (a == 'v' && b == 'e') ||
+               (a == 'l' && b == 'l'))
+        end = i + 3;
+    }
+    // [^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+
+    if (!end) {
+      size_t j = i;
+      if (!isNl(i) && cls[i] != CpClass::Letter && cls[i] != CpClass::Number &&
+          i + 1 < n && isLM(i + 1))
+        j = i + 1; // optional prefix (a mark prefix is fine too)
+      if (isLM(j)) {
+        while (j < n && isLM(j))
+          ++j;
+        end = j;
+      }
+    }
+    // \p{N}
+    if (!end && cls[i] == CpClass::Number)
+      end = i + 1;
+    // ` ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*`
+    if (!end) {
+      size_t j = i;
+      if (cps[j] == ' ' && j + 1 < n && cls[j + 1] == CpClass::Other)
+        ++j;
+      if (cls[j] == CpClass::Other) {
+        while (j < n && cls[j] == CpClass::Other)
+          ++j;
+        while (j < n && isNl(j))
+          ++j;
+        end = j;
+      }
+    }
+    // Whitespace alternatives: \s*[\r\n]+ | \s+(?!\S) | \s+
+    if (!end && cls[i] == CpClass::Space) {
+      size_t runEnd = i;
+      while (runEnd < n && cls[runEnd] == CpClass::Space)
+        ++runEnd;
+      size_t lastNl = n;
+      for (size_t j = i; j < runEnd; ++j)
+        if (isNl(j))
+          lastNl = j;
+      if (lastNl != n)
+        end = lastNl + 1;
+      else if (runEnd == n || runEnd - i == 1)
+        end = runEnd;
+      else
+        end = runEnd - 1; // leave one space to prefix the next word
+    }
+    if (!end)
+      end = i + 1; // unreachable for well-formed classes; never stall
+    out.emplace_back(text, off[i], off[end] - off[i]);
+    i = end;
+  }
+  return out;
+}
+
+} // namespace
+
 // Encode a text segment (no special tokens) using GPT-2 byte-level BPE.
 void LlamaModel::encodeBPESegment(const std::string &segment,
                                   std::vector<int> &ids) const {
-  auto pretokens = pretokenizeGPT2(segment);
+  auto pretokens = tokenizerPre_ == "qwen35" ? pretokenizeQwen35(segment)
+                                             : pretokenizeGPT2(segment);
 
   for (const auto &pt : pretokens) {
     // Convert each byte to its GPT-2 unicode character
