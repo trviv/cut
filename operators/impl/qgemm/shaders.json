@@ -48,6 +48,10 @@
             "output": "Float32"
           }
         ]
+      },
+      "defines": {
+        "Q4_KS": 2,
+        "Q4_STAGES": 2
       }
     },
     {
@@ -72,6 +76,10 @@
             "output": "Float32"
           }
         ]
+      },
+      "defines": {
+        "Q6_KS": 2,
+        "Q6_STAGES": 2
       }
     },
     {
