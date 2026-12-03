@@ -3390,6 +3390,222 @@ TEST_F(MatrixOpsTest, BinaryOpRowBcast_AddMul_MatchesCPU) {
 }
 
 // ============================================================================
+// Gated DeltaNet (Qwen3.5 linear attention) ops
+// ============================================================================
+
+// Causal conv1d (kernel 4) + SiLU with a rolling state, reading the conv input
+// at a column offset of a wider row. Split over two calls so the state
+// carry-over is checked as well.
+// N1/N2 below 8 exercise the sequential decode kernel, >= 8 the parallel
+// prefill kernel plus the separate state update.
+static void checkSsmConv(Runtime *runtime_, uint32_t N1, uint32_t N2) {
+  const uint32_t C = 36, xStride = 44, xOffset = 4;
+  const uint32_t N = N1 + N2;
+  std::mt19937 gen(11);
+  std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+  std::vector<float> x(N * xStride), w(C * 4), state0(3 * C);
+  for (auto &v : x) v = dist(gen);
+  for (auto &v : w) v = dist(gen);
+  for (auto &v : state0) v = dist(gen);
+
+  // CPU reference.
+  std::vector<float> ref(N * C), hist = state0;
+  for (uint32_t c = 0; c < C; ++c) {
+    float h[3] = {hist[c], hist[C + c], hist[2 * C + c]};
+    for (uint32_t t = 0; t < N; ++t) {
+      float xv = x[t * xStride + xOffset + c];
+      float acc = w[c * 4] * h[0] + w[c * 4 + 1] * h[1] + w[c * 4 + 2] * h[2] +
+                  w[c * 4 + 3] * xv;
+      ref[t * C + c] = acc / (1.0f + std::exp(-acc));
+      h[0] = h[1];
+      h[1] = h[2];
+      h[2] = xv;
+    }
+    hist[c] = h[0];
+    hist[C + c] = h[1];
+    hist[2 * C + c] = h[2];
+  }
+
+  auto bufW = runtime_->createTensor({C, 4}, DataType::Float32, w.data());
+  auto bufState =
+      runtime_->createTensor({3, C}, DataType::Float32, state0.data());
+  auto bufX1 = runtime_->createTensor({N1, xStride}, DataType::Float32, x.data());
+  auto bufX2 = runtime_->createTensor({N2, xStride}, DataType::Float32,
+                                      x.data() + N1 * xStride);
+  auto out1 = runtime_->ops().ssmConv(bufX1, bufW, bufState, N1, xStride, xOffset);
+  runtime_->ops().barrier();
+  auto out2 = runtime_->ops().ssmConv(bufX2, bufW, bufState, N2, xStride, xOffset);
+
+  std::vector<float> got(N * C), gotState(3 * C);
+  runtime_->copyFromTensor(out1, got.data(), N1 * C * sizeof(float));
+  runtime_->copyFromTensor(out2, got.data() + N1 * C, N2 * C * sizeof(float));
+  runtime_->copyFromTensor(bufState, gotState.data(), gotState.size() * sizeof(float));
+  for (uint32_t i = 0; i < N * C; ++i)
+    ASSERT_NEAR(got[i], ref[i], 1e-5f) << "out i=" << i;
+  for (uint32_t i = 0; i < 3 * C; ++i)
+    ASSERT_NEAR(gotState[i], hist[i], 0.0f) << "state i=" << i;
+}
+
+TEST_F(MatrixOpsTest, SsmConv_MatchesCPU) { checkSsmConv(runtime_, 3, 2); }
+
+TEST_F(MatrixOpsTest, SsmConv_PrefillPath_MatchesCPU) {
+  checkSsmConv(runtime_, 9, 12);
+}
+
+// Fused Gated DeltaNet step against a double-precision CPU reference: 2 key
+// heads tiled across 4 value heads (v head h uses k head h % 2), z/beta/alpha
+// read from a strided projection, two calls to check the state carry-over.
+// N1/N2 below 8 exercise the fused decode kernel, >= 8 the three-stage
+// prefill path (GdnPrep -> GdnScan -> GdnGatedNorm).
+static void checkGatedDeltaNet(Runtime *runtime_, uint32_t N1, uint32_t N2) {
+  const uint32_t D = 128, nK = 2, nV = 4, N = N1 + N2;
+  const uint32_t keyDim = nK * D, convDim = 2 * keyDim + nV * D;
+  const uint32_t zOff = 0, betaOff = nV * D, alphaOff = betaOff + nV;
+  const uint32_t projStride = alphaOff + nV; // 520, a multiple of 4
+  const float eps = 1e-6f;
+  std::mt19937 gen(5);
+  std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+  std::vector<float> qkv(N * convDim), proj(N * projStride), ssmA(nV), dtB(nV),
+      normW(D), state0(nV * D * D);
+  for (auto &v : qkv) v = dist(gen);
+  for (auto &v : proj) v = dist(gen);
+  for (auto &v : ssmA) v = -std::exp(dist(gen));
+  for (auto &v : dtB) v = dist(gen);
+  for (auto &v : normW) v = 1.0f + 0.2f * dist(gen);
+  for (auto &v : state0) v = 0.1f * dist(gen);
+
+  std::vector<double> S(state0.begin(), state0.end());
+  std::vector<float> ref(N * nV * D);
+  for (uint32_t t = 0; t < N; ++t) {
+    for (uint32_t h = 0; h < nV; ++h) {
+      const uint32_t kh = h % nK;
+      const float *row = &qkv[t * convDim];
+      double qn = 0, kn = 0;
+      for (uint32_t i = 0; i < D; ++i) {
+        qn += double(row[kh * D + i]) * row[kh * D + i];
+        kn += double(row[keyDim + kh * D + i]) * row[keyDim + kh * D + i];
+      }
+      qn = std::max(std::sqrt(qn), double(eps));
+      kn = std::max(std::sqrt(kn), double(eps));
+      std::vector<double> q(D), k(D), o(D);
+      for (uint32_t i = 0; i < D; ++i) {
+        q[i] = row[kh * D + i] / qn / std::sqrt(double(D));
+        k[i] = row[keyDim + kh * D + i] / kn;
+      }
+      const double a = proj[t * projStride + alphaOff + h] + dtB[h];
+      const double g = std::exp(ssmA[h] * std::log1p(std::exp(a)));
+      const double beta = 1.0 / (1.0 + std::exp(-proj[t * projStride + betaOff + h]));
+      double *Sh = &S[size_t(h) * D * D]; // Sh[k * D + j]
+      for (uint32_t j = 0; j < D; ++j) {
+        double kv = 0;
+        for (uint32_t i = 0; i < D; ++i) {
+          Sh[i * D + j] *= g;
+          kv += Sh[i * D + j] * k[i];
+        }
+        const double d = (row[2 * keyDim + h * D + j] - kv) * beta;
+        double acc = 0;
+        for (uint32_t i = 0; i < D; ++i) {
+          Sh[i * D + j] += k[i] * d;
+          acc += Sh[i * D + j] * q[i];
+        }
+        o[j] = acc;
+      }
+      double ss = 0;
+      for (uint32_t j = 0; j < D; ++j) ss += o[j] * o[j];
+      const double r = 1.0 / std::sqrt(ss / D + eps);
+      for (uint32_t j = 0; j < D; ++j) {
+        const double z = proj[t * projStride + zOff + h * D + j];
+        ref[t * nV * D + h * D + j] =
+            float(o[j] * r * normW[j] * (z / (1.0 + std::exp(-z))));
+      }
+    }
+  }
+
+  auto mk = [&](std::vector<uint32_t> shape, const float *p) {
+    return runtime_->createTensor(shape, DataType::Float32, p);
+  };
+  auto bA = mk({nV}, ssmA.data()), bDt = mk({nV}, dtB.data()),
+       bNw = mk({D}, normW.data()), bS = mk({nV, D, D}, state0.data());
+  auto q1 = mk({N1, convDim}, qkv.data()), q2 = mk({N2, convDim}, qkv.data() + N1 * convDim);
+  auto p1 = mk({N1, projStride}, proj.data()),
+       p2 = mk({N2, projStride}, proj.data() + N1 * projStride);
+  auto o1 = runtime_->ops().gatedDeltaNet(q1, p1, bA, bDt, bNw, bS, N1, nK, nV,
+                                          convDim, projStride, zOff, betaOff,
+                                          alphaOff, eps);
+  runtime_->ops().barrier();
+  auto o2 = runtime_->ops().gatedDeltaNet(q2, p2, bA, bDt, bNw, bS, N2, nK, nV,
+                                          convDim, projStride, zOff, betaOff,
+                                          alphaOff, eps);
+
+  std::vector<float> got(N * nV * D), gotS(nV * D * D);
+  runtime_->copyFromTensor(o1, got.data(), N1 * nV * D * sizeof(float));
+  runtime_->copyFromTensor(o2, got.data() + N1 * nV * D, N2 * nV * D * sizeof(float));
+  runtime_->copyFromTensor(bS, gotS.data(), gotS.size() * sizeof(float));
+  for (uint32_t i = 0; i < got.size(); ++i)
+    ASSERT_NEAR(got[i], ref[i], std::abs(ref[i]) * 1e-3f + 1e-4f) << "out i=" << i;
+  for (uint32_t i = 0; i < gotS.size(); ++i)
+    ASSERT_NEAR(gotS[i], S[i], std::abs(S[i]) * 1e-3 + 1e-5) << "state i=" << i;
+}
+
+TEST_F(MatrixOpsTest, GatedDeltaNet_MatchesCPU) {
+  checkGatedDeltaNet(runtime_, 2, 2);
+}
+
+TEST_F(MatrixOpsTest, GatedDeltaNet_PrefillPath_MatchesCPU) {
+  checkGatedDeltaNet(runtime_, 20, 21);
+}
+
+// In-place per-head RMSNorm over a column window of strided rows; columns
+// outside the window must be untouched.
+TEST_F(MatrixOpsTest, HeadRMSNorm_InPlaceStrided_MatchesCPU) {
+  const uint32_t rows = 3, nHeads = 2, headDim = 160, stride = 400, off = 40;
+  std::mt19937 gen(7);
+  std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
+  std::vector<float> data(rows * stride), w(headDim);
+  for (auto &v : data) v = dist(gen);
+  for (auto &v : w) v = dist(gen);
+  std::vector<float> ref = data;
+  for (uint32_t r = 0; r < rows; ++r) {
+    for (uint32_t h = 0; h < nHeads; ++h) {
+      float *x = &ref[r * stride + off + h * headDim];
+      double ss = 0;
+      for (uint32_t i = 0; i < headDim; ++i) ss += double(x[i]) * x[i];
+      const float s = float(1.0 / std::sqrt(ss / headDim + 1e-6));
+      for (uint32_t i = 0; i < headDim; ++i) x[i] = x[i] * s * w[i];
+    }
+  }
+  auto bufD = runtime_->createTensor({rows, stride}, DataType::Float32, data.data());
+  auto bufW = runtime_->createTensor({headDim}, DataType::Float32, w.data());
+  runtime_->ops().headRMSNorm(bufD, bufW, rows, nHeads, headDim, stride, off, 1e-6f);
+  std::vector<float> got(rows * stride);
+  runtime_->copyFromTensor(bufD, got.data(), got.size() * sizeof(float));
+  for (uint32_t i = 0; i < got.size(); ++i)
+    ASSERT_NEAR(got[i], ref[i], std::abs(ref[i]) * 1e-5f + 1e-5f) << "i=" << i;
+}
+
+// In-place data *= sigmoid(gate) with the gate at a column offset of wider rows.
+TEST_F(MatrixOpsTest, SigmoidGateMul_MatchesCPU) {
+  const uint32_t rows = 3, width = 300, gStride = 612, gOff = 300;
+  std::mt19937 gen(9);
+  std::uniform_real_distribution<float> dist(-4.0f, 4.0f);
+  std::vector<float> data(rows * width), gate(rows * gStride);
+  for (auto &v : data) v = dist(gen);
+  for (auto &v : gate) v = dist(gen);
+  auto bufD = runtime_->createTensor({rows, width}, DataType::Float32, data.data());
+  auto bufG = runtime_->createTensor({rows, gStride}, DataType::Float32, gate.data());
+  runtime_->ops().sigmoidGateMul(bufD, bufG, rows, width, width, gStride, gOff);
+  std::vector<float> got(rows * width);
+  runtime_->copyFromTensor(bufD, got.data(), got.size() * sizeof(float));
+  for (uint32_t r = 0; r < rows; ++r) {
+    for (uint32_t c = 0; c < width; ++c) {
+      const float g = gate[r * gStride + gOff + c];
+      const float want = data[r * width + c] / (1.0f + std::exp(-g));
+      ASSERT_NEAR(got[r * width + c], want, 1e-5f) << "r=" << r << " c=" << c;
+    }
+  }
+}
+
+// ============================================================================
 // MatMulQ4 Tests
 // ============================================================================
 

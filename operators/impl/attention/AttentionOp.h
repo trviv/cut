@@ -299,4 +299,218 @@ private:
   std::vector<uint32_t> outShape_;
 };
 
+// ============================================================================
+// Gated DeltaNet linear attention (Qwen3.5 / Qwen3-Next) and helpers. All are
+// Float32-only and read their inputs in place from fused projection outputs
+// through explicit row strides / column offsets, so no slices are copied.
+// ============================================================================
+
+/// Causal depthwise conv1d (kernel size 4) over a rolling per-channel state,
+/// followed by SiLU. Walks nTokens in order and leaves the last 3 inputs in
+/// `state` ([3, channels]). Output: [nTokens, channels].
+class SsmConvOpNode : public OpNode {
+public:
+  SsmConvOpNode(TensorStore &store,
+                const Tensor &x,
+                const Tensor &weight,
+                const Tensor &state,
+                uint32_t nTokens,
+                uint32_t xStride,
+                uint32_t xOffset,
+                const Tensor &preallocOutput = {},
+                bool parallel = false,
+                std::optional<uint32_t> spec = {});
+
+  DataType outputDtype() const override { return DataType::Float32; }
+  std::optional<std::vector<uint32_t>> shader() const override;
+  size_t shaderKey() const override { return shaderKeyWith(parallel_ ? 8 : 1); }
+  std::vector<uint32_t> outputShape() const override;
+  ThreadSize dispatchSize() const override;
+  std::vector<uint8_t> pushConstants() const override;
+  std::string displayName() const override {
+    return parallel_ ? "SsmConvPar" : "SsmConv";
+  }
+
+private:
+  uint32_t nTokens_, channels_, xStride_, xOffset_, wStride_, outStride_;
+  // parallel: the prefill kernel (all tokens at once, state NOT advanced;
+  // follow with SsmConvStateOpNode).
+  bool parallel_;
+};
+
+/// Advances SsmConv's rolling state ([3, channels], in place) past nTokens
+/// inputs read like SsmConv's x. Pairs with the parallel SsmConvOpNode.
+class SsmConvStateOpNode : public OpNode {
+public:
+  SsmConvStateOpNode(TensorStore &store, const Tensor &x, const Tensor &state,
+                     uint32_t nTokens, uint32_t xStride, uint32_t xOffset);
+  DataType outputDtype() const override { return DataType::Float32; }
+  std::optional<std::vector<uint32_t>> shader() const override;
+  size_t shaderKey() const override { return shaderKeyWith(9); }
+  std::vector<uint32_t> outputShape() const override;
+  ThreadSize dispatchSize() const override;
+  std::vector<uint8_t> pushConstants() const override;
+  std::string displayName() const override { return "SsmConvState"; }
+
+private:
+  uint32_t nTokens_, channels_, xStride_, xOffset_, stateStride_;
+};
+
+/// Fused Gated DeltaNet over nTokens: q/k L2-norm, decay/beta gates,
+/// delta-rule update of `state` ([nVHeads, 128, 128]) and gated RMSNorm.
+/// qkv is the SsmConv output; proj holds z / beta / alpha at the given column
+/// offsets. Head size is fixed at 128. Output: [nTokens, nVHeads * 128].
+class GatedDeltaNetOpNode : public OpNode {
+public:
+  GatedDeltaNetOpNode(TensorStore &store,
+                      const Tensor &qkv,
+                      const Tensor &proj,
+                      const Tensor &ssmA,
+                      const Tensor &dtBias,
+                      const Tensor &normWeight,
+                      const Tensor &state,
+                      uint32_t nTokens,
+                      uint32_t nKHeads,
+                      uint32_t nVHeads,
+                      uint32_t qkvStride,
+                      uint32_t projStride,
+                      uint32_t zOffset,
+                      uint32_t betaOffset,
+                      uint32_t alphaOffset,
+                      float eps,
+                      const Tensor &preallocOutput = {},
+                      std::optional<uint32_t> spec = {});
+
+  static constexpr uint32_t kHeadDim = 128;
+
+  DataType outputDtype() const override { return DataType::Float32; }
+  std::optional<std::vector<uint32_t>> shader() const override;
+  size_t shaderKey() const override { return shaderKeyWith(2); }
+  std::vector<uint32_t> outputShape() const override;
+  ThreadSize dispatchSize() const override;
+  std::vector<uint8_t> pushConstants() const override;
+  std::string displayName() const override { return "GatedDeltaNet"; }
+
+private:
+  uint32_t nTokens_, nKHeads_, nVHeads_, qkvStride_, projStride_;
+  uint32_t zOffset_, betaOffset_, alphaOffset_, outStride_;
+  float eps_;
+};
+
+/// Gated DeltaNet prefill path (N >= GatedDeltaNetOpNode's fused path's
+/// sweet spot): GdnPrep normalizes q/k for all tokens, GdnScan runs the
+/// recurrence without block synchronization (4 lanes per state column),
+/// GdnGatedNorm applies the gated RMSNorm in place. Same math as the fused
+/// GatedDeltaNetOpNode.
+class GdnPrepOpNode : public OpNode {
+public:
+  GdnPrepOpNode(TensorStore &store, const Tensor &qkv, uint32_t nTokens,
+                uint32_t nKHeads, uint32_t qkvStride, float eps);
+  DataType outputDtype() const override { return DataType::Float32; }
+  std::optional<std::vector<uint32_t>> shader() const override;
+  size_t shaderKey() const override { return shaderKeyWith(5); }
+  std::vector<uint32_t> outputShape() const override;
+  ThreadSize dispatchSize() const override;
+  std::vector<uint8_t> pushConstants() const override;
+  std::string displayName() const override { return "GdnPrep"; }
+
+private:
+  uint32_t nTokens_, nKHeads_, qkvStride_;
+  float eps_;
+};
+
+class GdnScanOpNode : public OpNode {
+public:
+  GdnScanOpNode(TensorStore &store, const Tensor &qkv, const Tensor &qk,
+                const Tensor &proj, const Tensor &ssmA, const Tensor &dtBias,
+                const Tensor &state, const Tensor &out, uint32_t nTokens,
+                uint32_t nKHeads, uint32_t nVHeads, uint32_t qkvStride,
+                uint32_t projStride, uint32_t betaOffset, uint32_t alphaOffset);
+  DataType outputDtype() const override { return DataType::Float32; }
+  std::optional<std::vector<uint32_t>> shader() const override;
+  size_t shaderKey() const override { return shaderKeyWith(6); }
+  std::vector<uint32_t> outputShape() const override;
+  ThreadSize dispatchSize() const override;
+  std::vector<uint8_t> pushConstants() const override;
+  std::string displayName() const override { return "GdnScan"; }
+
+private:
+  uint32_t nTokens_, nKHeads_, nVHeads_, qkvStride_, projStride_;
+  uint32_t betaOffset_, alphaOffset_;
+};
+
+class GdnGatedNormOpNode : public OpNode {
+public:
+  GdnGatedNormOpNode(TensorStore &store, const Tensor &proj,
+                     const Tensor &normWeight, const Tensor &out,
+                     uint32_t nTokens, uint32_t nVHeads, uint32_t projStride,
+                     uint32_t zOffset, float eps);
+  DataType outputDtype() const override { return DataType::Float32; }
+  std::optional<std::vector<uint32_t>> shader() const override;
+  size_t shaderKey() const override { return shaderKeyWith(7); }
+  std::vector<uint32_t> outputShape() const override;
+  ThreadSize dispatchSize() const override;
+  std::vector<uint8_t> pushConstants() const override;
+  std::string displayName() const override { return "GdnGatedNorm"; }
+
+private:
+  uint32_t nTokens_, nVHeads_, projStride_, zOffset_;
+  float eps_;
+};
+
+/// In-place per-head RMSNorm with a weight shared by all heads (QK-norm),
+/// over nHeads heads of headDim elements starting at column colOffset of each
+/// of nRows rows (row stride rowStride) in `data`.
+class HeadRMSNormOpNode : public OpNode {
+public:
+  HeadRMSNormOpNode(TensorStore &store,
+                    const Tensor &data,
+                    const Tensor &weight,
+                    uint32_t nRows,
+                    uint32_t nHeads,
+                    uint32_t headDim,
+                    uint32_t rowStride,
+                    uint32_t colOffset,
+                    float eps,
+                    std::optional<uint32_t> spec = {});
+
+  DataType outputDtype() const override { return DataType::Float32; }
+  std::optional<std::vector<uint32_t>> shader() const override;
+  size_t shaderKey() const override { return shaderKeyWith(3); }
+  std::vector<uint32_t> outputShape() const override;
+  ThreadSize dispatchSize() const override;
+  std::vector<uint8_t> pushConstants() const override;
+  std::string displayName() const override { return "HeadRMSNorm"; }
+
+private:
+  uint32_t nRows_, nHeads_, headDim_, rowStride_, colOffset_;
+  float eps_;
+};
+
+/// In-place data[r][c] *= sigmoid(gate[r * gateStride + gateOffset + c]) for
+/// c < width over nRows rows (data row stride dataStride).
+class SigmoidGateMulOpNode : public OpNode {
+public:
+  SigmoidGateMulOpNode(TensorStore &store,
+                       const Tensor &data,
+                       const Tensor &gate,
+                       uint32_t nRows,
+                       uint32_t width,
+                       uint32_t dataStride,
+                       uint32_t gateStride,
+                       uint32_t gateOffset,
+                       std::optional<uint32_t> spec = {});
+
+  DataType outputDtype() const override { return DataType::Float32; }
+  std::optional<std::vector<uint32_t>> shader() const override;
+  size_t shaderKey() const override { return shaderKeyWith(4); }
+  std::vector<uint32_t> outputShape() const override;
+  ThreadSize dispatchSize() const override;
+  std::vector<uint8_t> pushConstants() const override;
+  std::string displayName() const override { return "SigmoidGateMul"; }
+
+private:
+  uint32_t nRows_, width_, dataStride_, gateStride_, gateOffset_;
+};
+
 } // namespace cut

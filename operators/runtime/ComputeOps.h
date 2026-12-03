@@ -335,6 +335,9 @@ enum OperatorEnum {
   Attention = OP_ATTENTION,
   FusedAttention = OP_FUSED_ATTENTION,
   BatchedFusedAttention = OP_BATCHED_FUSED_ATTENTION,
+  // Gated DeltaNet linear attention and its helpers (SsmConv, HeadRMSNorm,
+  // SigmoidGateMul); the op nodes tell their kernels apart via shaderKey.
+  LinearAttention = OP_LINEAR_ATTENTION,
 
   // ===========================================================================
   // Quantized matmul operations (371)

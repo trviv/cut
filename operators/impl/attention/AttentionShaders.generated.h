@@ -15,5 +15,14 @@ std::optional<std::vector<uint32_t>> compiledBatchedKVCacheWrite(DataType input,
 std::optional<std::vector<uint32_t>> compiledFusedRoPEKVWrite(DataType input, DataType output);
 std::optional<std::vector<uint32_t>> compiledBatchedAttentionReadCache(DataType input, DataType output);
 std::optional<std::vector<uint32_t>> compiledDiTAttention(DataType input, DataType output);
+std::optional<std::vector<uint32_t>> compiledSsmConv(DataType input, DataType output);
+std::optional<std::vector<uint32_t>> compiledGatedDeltaNet(DataType input, DataType output);
+std::optional<std::vector<uint32_t>> compiledHeadRMSNorm(DataType input, DataType output);
+std::optional<std::vector<uint32_t>> compiledSigmoidGateMul(DataType input, DataType output);
+std::optional<std::vector<uint32_t>> compiledGdnPrep(DataType input, DataType output);
+std::optional<std::vector<uint32_t>> compiledGdnScan(DataType input, DataType output);
+std::optional<std::vector<uint32_t>> compiledGdnGatedNorm(DataType input, DataType output);
+std::optional<std::vector<uint32_t>> compiledSsmConvPar(DataType input, DataType output);
+std::optional<std::vector<uint32_t>> compiledSsmConvState(DataType input, DataType output);
 
 } // namespace cut

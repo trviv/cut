@@ -396,6 +396,61 @@ public:
                                    const Tensor &preallocOutput = {},
                                    std::optional<uint32_t> spec = {});
 
+  // ===== Gated DeltaNet linear attention (Qwen3.5 / Qwen3-Next) =====
+  // These dispatch immediately (they update recurrent state in place) and
+  // read their inputs through explicit row strides / column offsets, so they
+  // work directly on fused projection outputs. Float32 only.
+
+  /// Causal depthwise conv1d (kernel 4) + SiLU over nTokens, advancing the
+  /// rolling `state` [3, channels]. Conv input (t, c) is
+  /// x[t * xStride + xOffset + c]; returns [nTokens, channels].
+  Tensor ssmConv(const Tensor &x,
+                 const Tensor &weight,
+                 const Tensor &state,
+                 uint32_t nTokens,
+                 uint32_t xStride,
+                 uint32_t xOffset,
+                 const Tensor &preallocOutput = {});
+
+  /// Fused Gated DeltaNet step over nTokens (see GatedDeltaNetOpNode).
+  /// Returns [nTokens, nVHeads * 128].
+  Tensor gatedDeltaNet(const Tensor &qkv,
+                       const Tensor &proj,
+                       const Tensor &ssmA,
+                       const Tensor &dtBias,
+                       const Tensor &normWeight,
+                       const Tensor &state,
+                       uint32_t nTokens,
+                       uint32_t nKHeads,
+                       uint32_t nVHeads,
+                       uint32_t qkvStride,
+                       uint32_t projStride,
+                       uint32_t zOffset,
+                       uint32_t betaOffset,
+                       uint32_t alphaOffset,
+                       float eps,
+                       const Tensor &preallocOutput = {});
+
+  /// In-place per-head RMSNorm with a shared [headDim] weight over nHeads
+  /// heads starting at colOffset of each of nRows rows of `data`.
+  void headRMSNorm(const Tensor &data,
+                   const Tensor &weight,
+                   uint32_t nRows,
+                   uint32_t nHeads,
+                   uint32_t headDim,
+                   uint32_t rowStride,
+                   uint32_t colOffset,
+                   float eps);
+
+  /// In-place data[r][c] *= sigmoid(gate[r * gateStride + gateOffset + c]).
+  void sigmoidGateMul(const Tensor &data,
+                      const Tensor &gate,
+                      uint32_t nRows,
+                      uint32_t width,
+                      uint32_t dataStride,
+                      uint32_t gateStride,
+                      uint32_t gateOffset);
+
   /// Batched fused attention for prefill: N tokens in one dispatch.
   Tensor batchedFusedAttention(const Tensor &q,
                                const Tensor &k,

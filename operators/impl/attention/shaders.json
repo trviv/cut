@@ -137,6 +137,114 @@
           }
         ]
       }
+    },
+    {
+      "name": "SsmConv",
+      "description": "Causal depthwise conv1d (kernel 4) over a rolling state + SiLU (Gated DeltaNet / Mamba short conv)",
+      "dtype_slots": {
+        "combos": [
+          {
+            "input": "Float32",
+            "output": "Float32"
+          }
+        ]
+      }
+    },
+    {
+      "name": "GatedDeltaNet",
+      "description": "Fused Gated DeltaNet step over N tokens: q/k L2-norm, decay/beta gates, delta-rule state update, gated RMSNorm",
+      "dtype_slots": {
+        "combos": [
+          {
+            "input": "Float32",
+            "output": "Float32"
+          }
+        ]
+      }
+    },
+    {
+      "name": "HeadRMSNorm",
+      "description": "In-place per-head RMSNorm with a shared weight (QK-norm) over strided rows",
+      "dtype_slots": {
+        "combos": [
+          {
+            "input": "Float32",
+            "output": "Float32"
+          }
+        ]
+      }
+    },
+    {
+      "name": "SigmoidGateMul",
+      "description": "In-place data *= sigmoid(gate) with a strided gate (gated attention output)",
+      "dtype_slots": {
+        "combos": [
+          {
+            "input": "Float32",
+            "output": "Float32"
+          }
+        ]
+      }
+    },
+    {
+      "name": "GdnPrep",
+      "description": "Gated DeltaNet prefill stage 1: per-token q/k L2 normalization (q pre-scaled)",
+      "dtype_slots": {
+        "combos": [
+          {
+            "input": "Float32",
+            "output": "Float32"
+          }
+        ]
+      }
+    },
+    {
+      "name": "GdnScan",
+      "description": "Gated DeltaNet prefill stage 2: sequential delta-rule scan, 4 lanes per state column, no block sync",
+      "dtype_slots": {
+        "combos": [
+          {
+            "input": "Float32",
+            "output": "Float32"
+          }
+        ]
+      }
+    },
+    {
+      "name": "GdnGatedNorm",
+      "description": "Gated DeltaNet prefill stage 3: in-place gated RMSNorm of the scan output",
+      "dtype_slots": {
+        "combos": [
+          {
+            "input": "Float32",
+            "output": "Float32"
+          }
+        ]
+      }
+    },
+    {
+      "name": "SsmConvPar",
+      "description": "Prefill causal conv1d (kernel 4) + SiLU, parallel over tokens; reads the rolling state for the first inputs",
+      "dtype_slots": {
+        "combos": [
+          {
+            "input": "Float32",
+            "output": "Float32"
+          }
+        ]
+      }
+    },
+    {
+      "name": "SsmConvState",
+      "description": "Advance the SsmConv rolling state after SsmConvPar",
+      "dtype_slots": {
+        "combos": [
+          {
+            "input": "Float32",
+            "output": "Float32"
+          }
+        ]
+      }
     }
   ]
 }

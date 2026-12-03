@@ -31,6 +31,7 @@
 #include "impl/sampling/RepetitionPenaltyOp.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 
@@ -1211,6 +1212,104 @@ Tensor Operations::batchedAttentionReadCache(const Tensor &q,
   Tensor out = node->output();
   dispatch(std::move(node));
   return out;
+}
+
+Tensor Operations::ssmConv(const Tensor &x,
+                           const Tensor &weight,
+                           const Tensor &state,
+                           uint32_t nTokens,
+                           uint32_t xStride,
+                           uint32_t xOffset,
+                           const Tensor &preallocOutput) {
+  // Prefill-sized batches: all (token, channel) outputs in parallel, then
+  // advance the state in a second dispatch. Decode keeps the single kernel.
+  const bool parallel = nTokens >= 8;
+  auto node = std::make_unique<SsmConvOpNode>(*store_, x, weight, state,
+                                              nTokens, xStride, xOffset,
+                                              preallocOutput, parallel);
+  Tensor out = node->output();
+  dispatch(std::move(node));
+  if (parallel) {
+    barrier(); // every reader of the old state is done before it is advanced
+    dispatch(std::make_unique<SsmConvStateOpNode>(*store_, x, state, nTokens,
+                                                  xStride, xOffset));
+  }
+  return out;
+}
+
+Tensor Operations::gatedDeltaNet(const Tensor &qkv,
+                                 const Tensor &proj,
+                                 const Tensor &ssmA,
+                                 const Tensor &dtBias,
+                                 const Tensor &normWeight,
+                                 const Tensor &state,
+                                 uint32_t nTokens,
+                                 uint32_t nKHeads,
+                                 uint32_t nVHeads,
+                                 uint32_t qkvStride,
+                                 uint32_t projStride,
+                                 uint32_t zOffset,
+                                 uint32_t betaOffset,
+                                 uint32_t alphaOffset,
+                                 float eps,
+                                 const Tensor &preallocOutput) {
+  // Prefill-sized batches take the three-stage path: the fused kernel keeps a
+  // head's whole state in one workgroup and synchronizes per token, which is
+  // ideal for decode but leaves most of the GPU idle over a long prompt.
+  // CUT_GDN_FUSED=1 forces the fused kernel for every size (A/B testing).
+  static const bool kForceFused = std::getenv("CUT_GDN_FUSED") != nullptr;
+  if (nTokens >= 8 && !kForceFused) {
+    // Validates the operands and creates the output exactly like the fused op.
+    GatedDeltaNetOpNode shape(*store_, qkv, proj, ssmA, dtBias, normWeight,
+                              state, nTokens, nKHeads, nVHeads, qkvStride,
+                              projStride, zOffset, betaOffset, alphaOffset, eps,
+                              preallocOutput);
+    Tensor out = shape.output();
+    auto prep = std::make_unique<GdnPrepOpNode>(*store_, qkv, nTokens, nKHeads,
+                                                qkvStride, eps);
+    Tensor qk = prep->output();
+    dispatch(std::move(prep));
+    barrier();
+    dispatch(std::make_unique<GdnScanOpNode>(
+        *store_, qkv, qk, proj, ssmA, dtBias, state, out, nTokens, nKHeads,
+        nVHeads, qkvStride, projStride, betaOffset, alphaOffset));
+    barrier();
+    dispatch(std::make_unique<GdnGatedNormOpNode>(*store_, proj, normWeight, out,
+                                                  nTokens, nVHeads, projStride,
+                                                  zOffset, eps));
+    return out;
+  }
+  auto node = std::make_unique<GatedDeltaNetOpNode>(
+      *store_, qkv, proj, ssmA, dtBias, normWeight, state, nTokens, nKHeads,
+      nVHeads, qkvStride, projStride, zOffset, betaOffset, alphaOffset, eps,
+      preallocOutput);
+  Tensor out = node->output();
+  dispatch(std::move(node));
+  return out;
+}
+
+void Operations::headRMSNorm(const Tensor &data,
+                             const Tensor &weight,
+                             uint32_t nRows,
+                             uint32_t nHeads,
+                             uint32_t headDim,
+                             uint32_t rowStride,
+                             uint32_t colOffset,
+                             float eps) {
+  dispatch(std::make_unique<HeadRMSNormOpNode>(*store_, data, weight, nRows,
+                                               nHeads, headDim, rowStride,
+                                               colOffset, eps));
+}
+
+void Operations::sigmoidGateMul(const Tensor &data,
+                                const Tensor &gate,
+                                uint32_t nRows,
+                                uint32_t width,
+                                uint32_t dataStride,
+                                uint32_t gateStride,
+                                uint32_t gateOffset) {
+  dispatch(std::make_unique<SigmoidGateMulOpNode>(
+      *store_, data, gate, nRows, width, dataStride, gateStride, gateOffset));
 }
 
 Tensor Operations::batchedFusedAttention(const Tensor &q,

@@ -4,6 +4,7 @@
 
 #include <cmath>
 #include <stdexcept>
+#include <string>
 
 namespace cut {
 
@@ -618,6 +619,371 @@ std::vector<uint8_t> FusedRoPEKVWriteOpNode::pushConstants() const {
     uint32_t halfDim;
     uint32_t alignedKvDim;
   } pc{qDim_, kvDim_, headDim_, halfDim_, alignedKvDim_};
+  return toBytes(pc);
+}
+
+// ============================================================================
+// Gated DeltaNet linear attention + helpers
+// ============================================================================
+
+namespace {
+uint32_t alignedTo4(uint32_t v) { return (v + 3) & ~3u; }
+uint32_t roundUp(uint32_t v, uint32_t m) { return (v + m - 1) / m * m; }
+void requireFloat32(TensorStore &store, const Tensor &t, const char *op,
+                    const char *what) {
+  if (store.getTensor(t).getDtype() != DataType::Float32) {
+    throw std::runtime_error(std::string(op) + ": " + what +
+                             " must be Float32");
+  }
+}
+} // namespace
+
+// --- SsmConvOpNode ---
+
+SsmConvOpNode::SsmConvOpNode(TensorStore &store,
+                             const Tensor &x,
+                             const Tensor &weight,
+                             const Tensor &state,
+                             uint32_t nTokens,
+                             uint32_t xStride,
+                             uint32_t xOffset,
+                             const Tensor &preallocOutput,
+                             bool parallel,
+                             std::optional<uint32_t> spec)
+    : OpNode(LinearAttention, store, spec), nTokens_(nTokens),
+      xStride_(xStride), xOffset_(xOffset), parallel_(parallel) {
+  requireFloat32(store, x, "SsmConv", "x");
+  requireFloat32(store, weight, "SsmConv", "weight");
+  requireFloat32(store, state, "SsmConv", "state");
+  const auto wShape = store.getTensor(weight).getShape();
+  const auto sShape = store.getTensor(state).getShape();
+  if (wShape.size() != 2 || wShape[1] != 4) {
+    throw std::runtime_error("SsmConv: weight must be [channels, 4]");
+  }
+  channels_ = wShape[0];
+  if (sShape.size() != 2 || sShape[0] != 3 || sShape[1] != channels_) {
+    throw std::runtime_error("SsmConv: state must be [3, channels]");
+  }
+  wStride_ = alignedTo4(wShape[1]);
+  outStride_ = alignedTo4(channels_);
+
+  inputs_ = {x, weight, state};
+  output_ = preallocOutput
+                ? preallocOutput
+                : store.createTensorEmpty(outputShape(), DataType::Float32);
+}
+
+std::optional<std::vector<uint32_t>> SsmConvOpNode::shader() const {
+  return parallel_ ? compiledSsmConvPar(DataType::Float32, DataType::Float32)
+                   : compiledSsmConv(DataType::Float32, DataType::Float32);
+}
+
+std::vector<uint32_t> SsmConvOpNode::outputShape() const {
+  return {nTokens_, channels_};
+}
+
+ThreadSize SsmConvOpNode::dispatchSize() const {
+  return {roundUp(channels_, 256), parallel_ ? nTokens_ : 1u, 1};
+}
+
+SsmConvStateOpNode::SsmConvStateOpNode(TensorStore &store, const Tensor &x,
+                                       const Tensor &state, uint32_t nTokens,
+                                       uint32_t xStride, uint32_t xOffset)
+    : OpNode(LinearAttention, store), nTokens_(nTokens), xStride_(xStride),
+      xOffset_(xOffset) {
+  const auto sShape = store.getTensor(state).getShape();
+  if (sShape.size() != 2 || sShape[0] != 3) {
+    throw std::runtime_error("SsmConvState: state must be [3, channels]");
+  }
+  channels_ = sShape[1];
+  stateStride_ = alignedTo4(channels_);
+  inputs_ = {x};
+  output_ = state; // in place
+}
+
+std::optional<std::vector<uint32_t>> SsmConvStateOpNode::shader() const {
+  return compiledSsmConvState(DataType::Float32, DataType::Float32);
+}
+
+std::vector<uint32_t> SsmConvStateOpNode::outputShape() const {
+  return store_->getTensor(output_).getShape();
+}
+
+ThreadSize SsmConvStateOpNode::dispatchSize() const {
+  return {roundUp(channels_, 256), 1, 1};
+}
+
+std::vector<uint8_t> SsmConvStateOpNode::pushConstants() const {
+  struct {
+    uint32_t nTokens, channels, xStride, xOffset, stateStride;
+  } pc{nTokens_, channels_, xStride_, xOffset_, stateStride_};
+  return toBytes(pc);
+}
+
+std::vector<uint8_t> SsmConvOpNode::pushConstants() const {
+  struct PushConstants {
+    uint32_t nTokens, channels, xStride, xOffset, wStride, outStride;
+  } pc{nTokens_, channels_, xStride_, xOffset_, wStride_, outStride_};
+  return toBytes(pc);
+}
+
+// --- GatedDeltaNetOpNode ---
+
+GatedDeltaNetOpNode::GatedDeltaNetOpNode(TensorStore &store,
+                                         const Tensor &qkv,
+                                         const Tensor &proj,
+                                         const Tensor &ssmA,
+                                         const Tensor &dtBias,
+                                         const Tensor &normWeight,
+                                         const Tensor &state,
+                                         uint32_t nTokens,
+                                         uint32_t nKHeads,
+                                         uint32_t nVHeads,
+                                         uint32_t qkvStride,
+                                         uint32_t projStride,
+                                         uint32_t zOffset,
+                                         uint32_t betaOffset,
+                                         uint32_t alphaOffset,
+                                         float eps,
+                                         const Tensor &preallocOutput,
+                                         std::optional<uint32_t> spec)
+    : OpNode(LinearAttention, store, spec), nTokens_(nTokens),
+      nKHeads_(nKHeads), nVHeads_(nVHeads), qkvStride_(qkvStride),
+      projStride_(projStride), zOffset_(zOffset), betaOffset_(betaOffset),
+      alphaOffset_(alphaOffset), eps_(eps) {
+  for (const Tensor *t : {&qkv, &proj, &ssmA, &dtBias, &normWeight, &state}) {
+    requireFloat32(store, *t, "GatedDeltaNet", "inputs");
+  }
+  if (nKHeads == 0 || nVHeads % nKHeads != 0) {
+    throw std::runtime_error(
+        "GatedDeltaNet: value heads must be a multiple of key heads");
+  }
+  const auto nShape = store.getTensor(normWeight).getShape();
+  if (nShape.size() != 1 || nShape[0] != kHeadDim) {
+    throw std::runtime_error("GatedDeltaNet: head size must be 128");
+  }
+  const auto sShape = store.getTensor(state).getShape();
+  if (sShape.size() != 3 || sShape[0] != nVHeads || sShape[1] != kHeadDim ||
+      sShape[2] != kHeadDim) {
+    throw std::runtime_error("GatedDeltaNet: state must be [nVHeads, 128, 128]");
+  }
+  outStride_ = nVHeads * kHeadDim;
+
+  inputs_ = {qkv, proj, ssmA, dtBias, normWeight, state};
+  output_ = preallocOutput
+                ? preallocOutput
+                : store.createTensorEmpty(outputShape(), DataType::Float32);
+}
+
+std::optional<std::vector<uint32_t>> GatedDeltaNetOpNode::shader() const {
+  return compiledGatedDeltaNet(DataType::Float32, DataType::Float32);
+}
+
+std::vector<uint32_t> GatedDeltaNetOpNode::outputShape() const {
+  return {nTokens_, nVHeads_ * kHeadDim};
+}
+
+ThreadSize GatedDeltaNetOpNode::dispatchSize() const {
+  return {nVHeads_ * kHeadDim, 1, 1};
+}
+
+std::vector<uint8_t> GatedDeltaNetOpNode::pushConstants() const {
+  struct PushConstants {
+    uint32_t nTokens, nKHeads, qkvStride, projStride;
+    uint32_t zOffset, betaOffset, alphaOffset, outStride;
+    float eps, qScale;
+  } pc{nTokens_,  nKHeads_,    qkvStride_,  projStride_,
+       zOffset_,  betaOffset_, alphaOffset_, outStride_,
+       eps_,      1.0f / std::sqrt(static_cast<float>(kHeadDim))};
+  return toBytes(pc);
+}
+
+// --- Gated DeltaNet prefill stages ---
+
+GdnPrepOpNode::GdnPrepOpNode(TensorStore &store, const Tensor &qkv,
+                             uint32_t nTokens, uint32_t nKHeads,
+                             uint32_t qkvStride, float eps)
+    : OpNode(LinearAttention, store), nTokens_(nTokens), nKHeads_(nKHeads),
+      qkvStride_(qkvStride), eps_(eps) {
+  requireFloat32(store, qkv, "GdnPrep", "qkv");
+  inputs_ = {qkv};
+  output_ = store.createTensorEmpty(outputShape(), DataType::Float32);
+}
+
+std::optional<std::vector<uint32_t>> GdnPrepOpNode::shader() const {
+  return compiledGdnPrep(DataType::Float32, DataType::Float32);
+}
+
+std::vector<uint32_t> GdnPrepOpNode::outputShape() const {
+  return {nTokens_, 2 * nKHeads_ * GatedDeltaNetOpNode::kHeadDim};
+}
+
+ThreadSize GdnPrepOpNode::dispatchSize() const {
+  return {2 * nKHeads_ * GatedDeltaNetOpNode::kHeadDim, nTokens_, 1};
+}
+
+std::vector<uint8_t> GdnPrepOpNode::pushConstants() const {
+  struct {
+    uint32_t nKHeads, qkvStride, qkStride;
+    float eps, qScale;
+  } pc{nKHeads_, qkvStride_, 2 * nKHeads_ * GatedDeltaNetOpNode::kHeadDim,
+       eps_,
+       1.0f / std::sqrt(static_cast<float>(GatedDeltaNetOpNode::kHeadDim))};
+  return toBytes(pc);
+}
+
+GdnScanOpNode::GdnScanOpNode(TensorStore &store, const Tensor &qkv,
+                             const Tensor &qk, const Tensor &proj,
+                             const Tensor &ssmA, const Tensor &dtBias,
+                             const Tensor &state, const Tensor &out,
+                             uint32_t nTokens, uint32_t nKHeads,
+                             uint32_t nVHeads, uint32_t qkvStride,
+                             uint32_t projStride, uint32_t betaOffset,
+                             uint32_t alphaOffset)
+    : OpNode(LinearAttention, store), nTokens_(nTokens), nKHeads_(nKHeads),
+      nVHeads_(nVHeads), qkvStride_(qkvStride), projStride_(projStride),
+      betaOffset_(betaOffset), alphaOffset_(alphaOffset) {
+  inputs_ = {qkv, qk, proj, ssmA, dtBias, state};
+  output_ = out;
+}
+
+std::optional<std::vector<uint32_t>> GdnScanOpNode::shader() const {
+  return compiledGdnScan(DataType::Float32, DataType::Float32);
+}
+
+std::vector<uint32_t> GdnScanOpNode::outputShape() const {
+  return store_->getTensor(output_).getShape();
+}
+
+ThreadSize GdnScanOpNode::dispatchSize() const {
+  // 4 blocks of 128 threads per value head.
+  return {nVHeads_ * 4 * 128, 1, 1};
+}
+
+std::vector<uint8_t> GdnScanOpNode::pushConstants() const {
+  const uint32_t D = GatedDeltaNetOpNode::kHeadDim;
+  struct {
+    uint32_t nTokens, nKHeads, qkvStride, qkStride, projStride, betaOffset,
+        alphaOffset, outStride;
+  } pc{nTokens_,   nKHeads_,    qkvStride_, 2 * nKHeads_ * D,
+       projStride_, betaOffset_, alphaOffset_, nVHeads_ * D};
+  return toBytes(pc);
+}
+
+GdnGatedNormOpNode::GdnGatedNormOpNode(TensorStore &store, const Tensor &proj,
+                                       const Tensor &normWeight,
+                                       const Tensor &out, uint32_t nTokens,
+                                       uint32_t nVHeads, uint32_t projStride,
+                                       uint32_t zOffset, float eps)
+    : OpNode(LinearAttention, store), nTokens_(nTokens), nVHeads_(nVHeads),
+      projStride_(projStride), zOffset_(zOffset), eps_(eps) {
+  inputs_ = {proj, normWeight};
+  output_ = out; // in place
+}
+
+std::optional<std::vector<uint32_t>> GdnGatedNormOpNode::shader() const {
+  return compiledGdnGatedNorm(DataType::Float32, DataType::Float32);
+}
+
+std::vector<uint32_t> GdnGatedNormOpNode::outputShape() const {
+  return store_->getTensor(output_).getShape();
+}
+
+ThreadSize GdnGatedNormOpNode::dispatchSize() const {
+  return {nVHeads_ * GatedDeltaNetOpNode::kHeadDim, nTokens_, 1};
+}
+
+std::vector<uint8_t> GdnGatedNormOpNode::pushConstants() const {
+  struct {
+    uint32_t outStride, projStride, zOffset;
+    float eps;
+  } pc{nVHeads_ * GatedDeltaNetOpNode::kHeadDim, projStride_, zOffset_, eps_};
+  return toBytes(pc);
+}
+
+// --- HeadRMSNormOpNode ---
+
+HeadRMSNormOpNode::HeadRMSNormOpNode(TensorStore &store,
+                                     const Tensor &data,
+                                     const Tensor &weight,
+                                     uint32_t nRows,
+                                     uint32_t nHeads,
+                                     uint32_t headDim,
+                                     uint32_t rowStride,
+                                     uint32_t colOffset,
+                                     float eps,
+                                     std::optional<uint32_t> spec)
+    : OpNode(LinearAttention, store, spec), nRows_(nRows), nHeads_(nHeads),
+      headDim_(headDim), rowStride_(rowStride), colOffset_(colOffset),
+      eps_(eps) {
+  requireFloat32(store, data, "HeadRMSNorm", "data");
+  requireFloat32(store, weight, "HeadRMSNorm", "weight");
+  const auto wShape = store.getTensor(weight).getShape();
+  if (wShape.size() != 1 || wShape[0] != headDim) {
+    throw std::runtime_error("HeadRMSNorm: weight must be [headDim]");
+  }
+  // In place: the normalized buffer is the "output" so the barrier tracker
+  // orders later readers of it after this dispatch.
+  inputs_ = {weight};
+  output_ = data;
+}
+
+std::optional<std::vector<uint32_t>> HeadRMSNormOpNode::shader() const {
+  return compiledHeadRMSNorm(DataType::Float32, DataType::Float32);
+}
+
+std::vector<uint32_t> HeadRMSNormOpNode::outputShape() const {
+  return store_->getTensor(output_).getShape();
+}
+
+ThreadSize HeadRMSNormOpNode::dispatchSize() const {
+  return {nHeads_ * 128, nRows_, 1};
+}
+
+std::vector<uint8_t> HeadRMSNormOpNode::pushConstants() const {
+  struct PushConstants {
+    uint32_t headDim, rowStride, colOffset;
+    float eps;
+  } pc{headDim_, rowStride_, colOffset_, eps_};
+  return toBytes(pc);
+}
+
+// --- SigmoidGateMulOpNode ---
+
+SigmoidGateMulOpNode::SigmoidGateMulOpNode(TensorStore &store,
+                                           const Tensor &data,
+                                           const Tensor &gate,
+                                           uint32_t nRows,
+                                           uint32_t width,
+                                           uint32_t dataStride,
+                                           uint32_t gateStride,
+                                           uint32_t gateOffset,
+                                           std::optional<uint32_t> spec)
+    : OpNode(LinearAttention, store, spec), nRows_(nRows), width_(width),
+      dataStride_(dataStride), gateStride_(gateStride),
+      gateOffset_(gateOffset) {
+  requireFloat32(store, data, "SigmoidGateMul", "data");
+  requireFloat32(store, gate, "SigmoidGateMul", "gate");
+  inputs_ = {gate};
+  output_ = data; // in place
+}
+
+std::optional<std::vector<uint32_t>> SigmoidGateMulOpNode::shader() const {
+  return compiledSigmoidGateMul(DataType::Float32, DataType::Float32);
+}
+
+std::vector<uint32_t> SigmoidGateMulOpNode::outputShape() const {
+  return store_->getTensor(output_).getShape();
+}
+
+ThreadSize SigmoidGateMulOpNode::dispatchSize() const {
+  return {roundUp(width_, 256), nRows_, 1};
+}
+
+std::vector<uint8_t> SigmoidGateMulOpNode::pushConstants() const {
+  struct PushConstants {
+    uint32_t width, dataStride, gateStride, gateOffset;
+  } pc{width_, dataStride_, gateStride_, gateOffset_};
   return toBytes(pc);
 }
 

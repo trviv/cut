@@ -327,6 +327,7 @@
 #define OP_ATTENTION 361
 #define OP_FUSED_ATTENTION 362
 #define OP_BATCHED_FUSED_ATTENTION 363
+#define OP_LINEAR_ATTENTION 364
 
 // =============================================================================
 // Quantized matmul operations (371)
