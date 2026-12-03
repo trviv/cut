@@ -3446,6 +3446,14 @@ int LlamaModel::prefillBatchedChunk(const std::vector<int> &tokens,
       hidden = ops.binaryOp(cut::BinaryAdd, proj, hidden);
     }
 
+    // Submit the mixer on its own too: only about half a layer of [N, *]
+    // intermediates is then in flight (recorded but not yet retired) at a
+    // time instead of up to two whole layers.
+    if (pipelinedPrefill()) {
+      ops.flush();
+      runtime_->submitPipelined(dev);
+    }
+
     // --- FFN ---
     QuantizedActs ffnQ, gateUpQ;
     const bool ffnPreQ = layer.w_gate.isNativeOnly() &&
