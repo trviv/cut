@@ -35,8 +35,9 @@ float worstVal() {
 void main(uint3 GTid : SV_GroupThreadID) {
     uint tid = GTid.x;
 
+    // Ties resolve to the lowest index (same rule as ReduceArg.cu).
     float localVal = worstVal();
-    uint localIdx = 0;
+    uint localIdx = 0xffffffffu;
     for (uint i = tid; i < pc.numElements; i += 256) {
         float b = dataIn[i];
         if (isBetter(b, localVal)) {
@@ -50,7 +51,9 @@ void main(uint3 GTid : SV_GroupThreadID) {
 
     for (uint stride = 128; stride > 0; stride >>= 1) {
         if (tid < stride) {
-            if (isBetter(sharedVal[tid + stride], sharedVal[tid])) {
+            float ov = sharedVal[tid + stride];
+            if (isBetter(ov, sharedVal[tid]) ||
+                (ov == sharedVal[tid] && sharedIdx[tid + stride] < sharedIdx[tid])) {
                 sharedVal[tid] = sharedVal[tid + stride];
                 sharedIdx[tid] = sharedIdx[tid + stride];
             }
@@ -59,6 +62,6 @@ void main(uint3 GTid : SV_GroupThreadID) {
     }
 
     if (tid == 0) {
-        dataOut[0] = (float)(sharedIdx[0]);
+        dataOut[0] = (float)(sharedIdx[0] == 0xffffffffu ? 0u : sharedIdx[0]);
     }
 }
