@@ -16,6 +16,7 @@
 #include <filesystem>
 #include <iostream>
 #include <map>
+#include <numeric>
 #include <stdexcept>
 
 namespace gguf {
@@ -1125,6 +1126,16 @@ void LlamaModel::load(const std::string &gguf_path,
     std::cout << "WARNING: n_ctx=" << config_.max_seq_len
               << " exceeds model context_length=" << model_ctx << ", capping\n";
     config_.max_seq_len = model_ctx;
+  }
+  // The attention kernels stage one score per cached position in a fixed
+  // shared-memory array (MAX_SEQ_LEN in operators/impl/attention); a longer
+  // cache would write past it.
+  constexpr uint32_t kMaxAttentionCtx = 2048;
+  if (config_.max_seq_len > kMaxAttentionCtx) {
+    std::cout << "WARNING: n_ctx=" << config_.max_seq_len
+              << " exceeds the attention kernels' limit of " << kMaxAttentionCtx
+              << " positions, capping\n";
+    config_.max_seq_len = kMaxAttentionCtx;
   }
 
   if (config_.dim == 0 || config_.n_layers == 0 || config_.n_heads == 0) {
@@ -2571,6 +2582,20 @@ GenerationResult LlamaModel::generate(const std::vector<int> &prompt_tokens,
                                       float repeat_penalty,
                                       int repeat_last_n,
                                       int forceMinNewTokens) {
+  // Every position needs a KV-cache row: keep prompt + generation within it.
+  const int ctx = static_cast<int>(config_.max_seq_len);
+  if (static_cast<int>(prompt_tokens.size()) >= ctx) {
+    throw std::runtime_error("prompt of " +
+                             std::to_string(prompt_tokens.size()) +
+                             " tokens does not fit the context of " +
+                             std::to_string(ctx) + " (raise --ctx-size)");
+  }
+  if (static_cast<int>(prompt_tokens.size()) + max_new_tokens > ctx) {
+    max_new_tokens = ctx - static_cast<int>(prompt_tokens.size());
+    std::cout << "Note: generation capped at " << max_new_tokens
+              << " new tokens by the context size " << ctx << "\n";
+  }
+
   resetCache();
 
   GenerationResult result;
@@ -2594,9 +2619,15 @@ GenerationResult LlamaModel::generate(const std::vector<int> &prompt_tokens,
           : std::max(1, static_cast<int>(prompt_tokens.size()) / 4);
   int generatedCount = 0;
 
+  // Whether the GPU factors are known to be all ones. Without a penalty the
+  // upload is skipped, but the EOS suppression of the first tokens (and any
+  // earlier generate() call) must still be cleared once, or EOS stays
+  // suppressed for the whole generation.
+  bool factorsAreOnes = false;
   auto uploadPenaltyFactors = [&](bool suppressEos = false) {
-    if (!hasPenalty && !suppressEos)
+    if (!hasPenalty && !suppressEos && factorsAreOnes)
       return;
+    factorsAreOnes = !hasPenalty && !suppressEos;
     std::vector<float> factors(vocabSize, 1.0f);
     if (hasPenalty) {
       size_t start = 0;
@@ -2648,6 +2679,23 @@ GenerationResult LlamaModel::generate(const std::vector<int> &prompt_tokens,
     next_token = prefillBatched(prompt_tokens);
   }
   generatedCount++;
+
+  // Debug knob: CUT_DUMP_TOP_LOGITS=k prints the k largest last-position
+  // logits after prefill, for numeric comparison against a reference runner.
+  if (const char *topEnv = std::getenv("CUT_DUMP_TOP_LOGITS")) {
+    const size_t k = std::min<size_t>(std::max(1, std::atoi(topEnv)), vocabSize);
+    std::vector<float> logits(vocabSize);
+    runtime_->copyFromTensor(logitsOutput_, logits.data(),
+                             vocabSize * sizeof(float), 0, 0, lastDevice_);
+    std::vector<uint32_t> idx(vocabSize);
+    std::iota(idx.begin(), idx.end(), 0u);
+    std::partial_sort(idx.begin(), idx.begin() + k, idx.end(),
+                      [&](uint32_t a, uint32_t b) { return logits[a] > logits[b]; });
+    std::cout << "TOP";
+    for (size_t i = 0; i < k; ++i)
+      std::cout << " " << idx[i] << ":" << logits[idx[i]];
+    std::cout << "\n";
+  }
 
   auto prefillEnd = std::chrono::high_resolution_clock::now();
   result.prefillMs =
