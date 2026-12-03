@@ -42,6 +42,18 @@ struct LlamaConfig {
   float rope_freq_base = 10000.0f;
   float norm_eps = 1e-5f;
   uint32_t max_seq_len = 512; // default matches llama.cpp n_ctx
+  uint32_t rope_dim = 0;      // rotary dims per head (== head_dim unless partial)
+
+  // Hybrid Gated DeltaNet + gated full attention (GGUF arch "qwen35", e.g.
+  // Qwen3.5 / Ornith). Every full_attn_interval-th layer is full attention;
+  // the rest are linear-attention (Gated DeltaNet) layers.
+  bool hybrid = false;
+  uint32_t full_attn_interval = 0;
+  uint32_t ssm_n_k_heads = 0;  // ssm.group_count  (q/k heads)
+  uint32_t ssm_n_v_heads = 0;  // ssm.time_step_rank (v heads)
+  uint32_t ssm_head_dim = 0;   // ssm.state_size (q/k/v head size)
+  uint32_t ssm_conv_dim() const { return (2 * ssm_n_k_heads + ssm_n_v_heads) * ssm_head_dim; }
+  uint32_t ssm_value_dim() const { return ssm_n_v_heads * ssm_head_dim; }
 };
 
 /// Weight handle that supports both plain and quantized storage.
@@ -97,6 +109,20 @@ struct LlamaLayer {
   // Fused gate+up weight [dim, 2*ffn_dim] — set for non-quantized F16 models.
   // Enables single matmul + slice instead of 2 separate matmuls.
   WeightHandle w_gate_up;
+
+  // ---- Hybrid (qwen35) layers. ffn_norm holds post_attention_norm. ----
+  // Rows of the fused wqkv projection output (0 = classic q|k|v layout).
+  // Full-attention layers: [q | gate | k | v], with q/gate de-interleaved
+  // and the partial-rotary dims of q/k permuted at load (see llama.cpp).
+  // Gated DeltaNet layers: wqkv is the fused input projection
+  // [conv qkv | z | beta | alpha] and wo is ssm_out.
+  uint32_t fusedRows = 0;
+  bool recurrent = false;              // Gated DeltaNet layer
+  cut::ComputeHandle q_norm, k_norm;   // [head_dim] QK-norm weights
+  cut::ComputeHandle ssm_conv;         // [conv_dim, 4] depthwise conv weight
+  cut::ComputeHandle ssm_a;            // [n_v_heads] = -exp(A_log)
+  cut::ComputeHandle ssm_dt;           // [n_v_heads] dt bias
+  cut::ComputeHandle ssm_norm;         // [ssm_head_dim] gated-norm weight
 };
 
 /// Per-layer KV cache stored on GPU.
@@ -104,6 +130,12 @@ struct KVCache {
   cut::ComputeHandle k_cache; // [max_seq_len, kv_dim] on GPU
   cut::ComputeHandle v_cache; // [max_seq_len, kv_dim] on GPU
   uint32_t seq_len = 0;       // Number of cached positions
+};
+
+/// Per-layer recurrent state of a Gated DeltaNet layer (on GPU, Float32).
+struct RecurrentState {
+  cut::ComputeHandle conv; // [3, conv_dim] last conv inputs, oldest first
+  cut::ComputeHandle ssm;  // [n_v_heads, head_dim, head_dim] delta-rule state
 };
 
 /// A pre-built, optimized computation graph with handles to rebindable inputs.
@@ -237,8 +269,12 @@ private:
   cut::ComputeHandle output_norm_;
   WeightHandle output_weight_; // LM head [dim, vocab_size]
 
-  // KV cache (per layer)
+  // KV cache (per layer; empty handles for Gated DeltaNet layers)
   std::vector<KVCache> kv_caches_;
+  // Recurrent state (per layer; empty handles for attention layers)
+  std::vector<RecurrentState> rec_states_;
+  /// Zero every Gated DeltaNet layer's conv and delta-rule state.
+  void resetRecurrentState();
 
   // ---- Device placement (multi-GPU pipeline split) ----
   // Device id per layer (contiguous runs form pipeline segments). Parsed
@@ -257,6 +293,8 @@ private:
   std::vector<cut::ComputeHandle> runtimeParamsBuffers_; // {pos, seqLen} each
   std::vector<cut::ComputeHandle> hiddenBuffers_; // [dim] segment entry buffer
   std::vector<cut::ComputeHandle> attnOutBuffers_;
+  // [ssm_value_dim] Gated DeltaNet output per device (hybrid models only).
+  std::vector<cut::ComputeHandle> ssmOutBuffers_;
   // [dim] Float16 destination for the embedding lookup; cast to Float32 into
   // the forward pass. The embedding table is Float16 to halve its VRAM.
   std::vector<cut::ComputeHandle> embedOutBuffers_;
@@ -324,9 +362,13 @@ private:
 
   // Helper: concatenate multiple F16 tensors row-wise, upload, and transpose.
   // Used for fused QKV and fused gate+up weights.
-  cut::ComputeHandle uploadFusedF16(const GGUFReader &reader,
-                                    const std::vector<std::string> &names,
-                                    size_t deviceId);
+  // Optional rowPerms[i][newRow] = oldRow reorders constituent i's rows (an
+  // empty entry keeps it as is); used to lay out qwen35 projections.
+  cut::ComputeHandle uploadFusedF16(
+      const GGUFReader &reader,
+      const std::vector<std::string> &names,
+      size_t deviceId,
+      const std::vector<std::vector<uint32_t>> &rowPerms = {});
 
   // Same, for Q8_0 weights: concatenates the int8 values and f16 scales
   // row-wise so QKV / gate+up can be fused WITHOUT dequantizing.
@@ -334,9 +376,23 @@ private:
   cut::Tensor embedTokens(const cut::Tensor &indices,
                           const cut::Tensor &preallocOutput = {});
 
-  WeightHandle uploadFusedQ8(const GGUFReader &reader,
-                             const std::vector<std::string> &names,
-                             size_t deviceId);
+  WeightHandle uploadFusedQ8(
+      const GGUFReader &reader,
+      const std::vector<std::string> &names,
+      size_t deviceId,
+      const std::vector<std::vector<uint32_t>> &rowPerms = {});
+
+  /// Fused projection for a hybrid layer: Q8 when every constituent is
+  /// Q8-able (F32/F16 constituents are quantized too), else fp16.
+  WeightHandle uploadFusedHybrid(
+      const GGUFReader &reader,
+      const std::vector<std::string> &names,
+      size_t deviceId,
+      const std::vector<std::vector<uint32_t>> &rowPerms = {});
+
+  /// Load the qwen35-specific tensors of layer i (attention or Gated
+  /// DeltaNet mixer, norms). FFN weights are loaded by the common path.
+  void loadHybridMixer(const GGUFReader &reader, uint32_t i);
 
   // Read a tensor as Q8_0 blocks: raw for native Q8_0, otherwise
   // CPU-dequantized and requantized (Q5_0/K-quants -> Q8_0).
@@ -384,6 +440,19 @@ private:
   /// Returns the updated hidden state.
   cut::ComputeHandle runLayer(uint32_t layerIdx,
                               const cut::ComputeHandle &hidden);
+
+  /// runLayer for hybrid (qwen35) models: gated full attention or Gated
+  /// DeltaNet mixer, then the shared FFN.
+  cut::ComputeHandle runHybridLayer(uint32_t layerIdx,
+                                    const cut::ComputeHandle &hidden);
+
+  /// prefillBatched mixer for one hybrid layer over N tokens: returns the
+  /// hidden state after the mixer + residual (FFN not included).
+  cut::ComputeHandle prefillHybridMixer(uint32_t layerIdx,
+                                        const cut::ComputeHandle &normed,
+                                        const cut::ComputeHandle &hidden,
+                                        uint32_t N,
+                                        const cut::ComputeHandle &posBuf);
 
   /// Operations for a given device id.
   cut::Operations &opsAt(size_t deviceId) const;

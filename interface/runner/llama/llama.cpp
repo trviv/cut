@@ -790,10 +790,27 @@ static bool groupFusable(std::initializer_list<GGMLType> types) {
   return anyF16Path;
 }
 
+// Reorder whole rows of a row-major matrix: out row r = in row perm[r]. An
+// empty perm leaves the data untouched.
+template <typename T>
+static void permuteRows(std::vector<T> &data, size_t rowLen,
+                        const std::vector<uint32_t> &perm) {
+  if (perm.empty())
+    return;
+  if (perm.size() * rowLen != data.size())
+    throw std::runtime_error("permuteRows: permutation does not cover tensor");
+  std::vector<T> out(data.size());
+  for (size_t r = 0; r < perm.size(); ++r)
+    std::copy_n(data.begin() + static_cast<size_t>(perm[r]) * rowLen, rowLen,
+                out.begin() + r * rowLen);
+  data.swap(out);
+}
+
 cut::ComputeHandle
 LlamaModel::uploadFusedF16(const GGUFReader &reader,
                            const std::vector<std::string> &names,
-                           size_t deviceId) {
+                           size_t deviceId,
+                           const std::vector<std::vector<uint32_t>> &rowPerms) {
   // Read multiple F16 (or GPU-dequantizable) tensors, concatenate rows, upload
   // once, transpose once. Constituent types may differ (a K-quant model mixes
   // e.g. Q4_K and Q6_K) — each is narrowed to fp16 on the host.
@@ -806,22 +823,27 @@ LlamaModel::uploadFusedF16(const GGUFReader &reader,
         static_cast<uint32_t>(reader.get_tensor_info(name).dimensions[1]);
   }
 
-  std::vector<uint8_t> combined(totalRows * K * 2);
+  std::vector<uint8_t> combined(static_cast<size_t>(totalRows) * K * 2);
   size_t off = 0;
-  for (const auto &name : names) {
+  for (size_t n = 0; n < names.size(); ++n) {
+    const auto &name = names[n];
     const auto &info = reader.get_tensor_info(name);
+    std::vector<uint16_t> half;
     if (info.type == GGMLType::F16) {
       auto raw = reader.read_tensor_raw(name);
-      memcpy(combined.data() + off, raw.data(), raw.size());
-      off += raw.size();
+      half.resize(raw.size() / 2);
+      memcpy(half.data(), raw.data(), raw.size());
     } else {
       // CPU-dequantize to f32, then narrow to fp16 on the host.
       auto f32 = reader.read_tensor_f32(name);
-      auto *dst = reinterpret_cast<uint16_t *>(combined.data() + off);
+      half.resize(f32.size());
       for (size_t i = 0; i < f32.size(); ++i)
-        dst[i] = f32ToF16(f32[i]);
-      off += f32.size() * 2;
+        half[i] = f32ToF16(f32[i]);
     }
+    if (n < rowPerms.size())
+      permuteRows(half, K, rowPerms[n]);
+    memcpy(combined.data() + off, half.data(), half.size() * 2);
+    off += half.size() * 2;
   }
 
   auto gpu = runtime_->createTensor({totalRows, K}, cut::DataType::Float16,
@@ -841,9 +863,11 @@ GGUFReader::Q8SeparatedData LlamaModel::readAsQ8(const GGUFReader &reader,
   return out;
 }
 
-WeightHandle LlamaModel::uploadFusedQ8(const GGUFReader &reader,
-                                       const std::vector<std::string> &names,
-                                       size_t deviceId) {
+WeightHandle
+LlamaModel::uploadFusedQ8(const GGUFReader &reader,
+                          const std::vector<std::string> &names,
+                          size_t deviceId,
+                          const std::vector<std::vector<uint32_t>> &rowPerms) {
   WeightHandle wh;
   // GGUF dims are [cols=K, rows=N]; all inputs share K. Concatenating along
   // rows (N) is contiguous for both the int8 values and the f16 scales, so
@@ -860,8 +884,12 @@ WeightHandle LlamaModel::uploadFusedQ8(const GGUFReader &reader,
   std::vector<uint16_t> scales;
   values.reserve(static_cast<size_t>(totalRows) * K);
   scales.reserve(static_cast<size_t>(totalRows) * blocksK);
-  for (const auto &name : names) {
-    auto q8 = readAsQ8(reader, name);
+  for (size_t n = 0; n < names.size(); ++n) {
+    auto q8 = readAsQ8(reader, names[n]);
+    if (n < rowPerms.size()) {
+      permuteRows(q8.values, K, rowPerms[n]);
+      permuteRows(q8.scales, blocksK, rowPerms[n]);
+    }
     values.insert(values.end(), q8.values.begin(), q8.values.end());
     scales.insert(scales.end(), q8.scales.begin(), q8.scales.end());
   }
@@ -880,6 +908,29 @@ WeightHandle LlamaModel::uploadFusedQ8(const GGUFReader &reader,
   }
   wh.qCols = K;
   wh.quantType = WeightHandle::QuantType::Q8_0;
+  return wh;
+}
+
+WeightHandle LlamaModel::uploadFusedHybrid(
+    const GGUFReader &reader,
+    const std::vector<std::string> &names,
+    size_t deviceId,
+    const std::vector<std::vector<uint32_t>> &rowPerms) {
+  // Small float constituents (the Gated DeltaNet beta/alpha projections are
+  // often left F32 by quantizers) are quantized along with the rest rather
+  // than forcing the whole group onto the fp16 path.
+  bool allQ8 = true;
+  for (const auto &name : names) {
+    const GGMLType t = reader.get_tensor_info(name).type;
+    const bool smallFloat =
+        (t == GGMLType::F32 || t == GGMLType::F16 || t == GGMLType::BF16) &&
+        reader.get_tensor_info(name).dimensions[1] <= 256;
+    allQ8 = allQ8 && (isQ8able(t) || smallFloat);
+  }
+  if (allQ8)
+    return uploadFusedQ8(reader, names, deviceId, rowPerms);
+  WeightHandle wh;
+  wh.handle = uploadFusedF16(reader, names, deviceId, rowPerms);
   return wh;
 }
 
@@ -1087,6 +1138,149 @@ cut::Tensor LlamaModel::graphWeight(cut::graph::GraphBuilder &builder,
 // Loading
 // ============================================================================
 
+// Within-head row order that turns partial NeoX RoPE (pairs (i, i + rot/2)
+// for i < rot/2, the remaining dims unrotated) into CUT's full-head half-split
+// RoPE (pairs (i, i + headDim/2)): perm[newDim] = oldDim. The rotated pairs
+// land at (i, i + headDim/2) and the unrotated dims fill the other slots,
+// where precomputeRoPE() writes an identity rotation. Applying the same
+// permutation to q and k leaves every q.k dot product unchanged.
+static std::vector<uint32_t> partialRopeHeadPerm(uint32_t headDim,
+                                                 uint32_t rotDim) {
+  const uint32_t half = headDim / 2, rotHalf = rotDim / 2;
+  std::vector<uint32_t> perm(headDim);
+  uint32_t next = rotDim;
+  for (uint32_t p = 0; p < headDim; ++p) {
+    if (p < rotHalf)
+      perm[p] = p;
+    else if (p >= half && p < half + rotHalf)
+      perm[p] = p - half + rotHalf;
+    else
+      perm[p] = next++;
+  }
+  return perm;
+}
+
+void LlamaModel::loadHybridMixer(const GGUFReader &reader, uint32_t i) {
+  const std::string blk = "blk." + std::to_string(i) + ".";
+  auto &layer = layers_[i];
+  const size_t dev = layerDevice_[i];
+
+  layer.ffn_norm =
+      uploadVector(reader.read_tensor_f32(blk + "post_attention_norm.weight"),
+                   dev);
+
+  auto rows = [&](const std::string &name) {
+    return static_cast<uint32_t>(reader.get_tensor_info(name).dimensions[1]);
+  };
+  auto cols = [&](const std::string &name) {
+    return static_cast<uint32_t>(reader.get_tensor_info(name).dimensions[0]);
+  };
+
+  layer.recurrent = (i + 1) % config_.full_attn_interval != 0;
+  if (!layer.recurrent) {
+    // Gated full attention. attn_q interleaves [q_h | gate_h] per head; lay
+    // the rows out as [q | gate], with q's rotary dims permuted (see
+    // partialRopeHeadPerm), then fuse with k (same permutation) and v.
+    const uint32_t D = config_.head_dim, nH = config_.n_heads,
+                   nKV = config_.n_kv_heads;
+    if (rows(blk + "attn_q.weight") != 2 * nH * D) {
+      throw std::runtime_error("qwen35: attn_q must hold query + gate rows");
+    }
+    const auto headPerm = partialRopeHeadPerm(D, config_.rope_dim);
+    std::vector<uint32_t> qPerm(2 * nH * D), kPerm(nKV * D);
+    for (uint32_t h = 0; h < nH; ++h) {
+      for (uint32_t p = 0; p < D; ++p) {
+        qPerm[h * D + p] = h * 2 * D + headPerm[p];
+        qPerm[nH * D + h * D + p] = h * 2 * D + D + p;
+      }
+    }
+    for (uint32_t h = 0; h < nKV; ++h)
+      for (uint32_t p = 0; p < D; ++p)
+        kPerm[h * D + p] = h * D + headPerm[p];
+
+    layer.wqkv = uploadFusedHybrid(
+        reader,
+        {blk + "attn_q.weight", blk + "attn_k.weight", blk + "attn_v.weight"},
+        dev, {qPerm, kPerm, {}});
+    layer.fusedRows = 2 * nH * D + 2 * nKV * D;
+
+    auto permuted = [&](const std::string &name) {
+      auto w = reader.read_tensor_f32(name);
+      std::vector<float> out(D);
+      for (uint32_t p = 0; p < D; ++p)
+        out[p] = w[headPerm[p]];
+      return uploadVector(out, dev);
+    };
+    layer.q_norm = permuted(blk + "attn_q_norm.weight");
+    layer.k_norm = permuted(blk + "attn_k_norm.weight");
+    layer.wo = uploadWeightMaybeQuantized(reader, blk + "attn_output.weight",
+                                          rows(blk + "attn_output.weight"),
+                                          cols(blk + "attn_output.weight"),
+                                          dev);
+    return;
+  }
+
+  // Gated DeltaNet. Fuse the four input projections that read the normed
+  // hidden state: [conv qkv | z (attn_gate) | beta | alpha].
+  const uint32_t convDim = config_.ssm_conv_dim();
+  const uint32_t valueDim = config_.ssm_value_dim();
+  const uint32_t nV = config_.ssm_n_v_heads;
+  if (rows(blk + "attn_qkv.weight") != convDim ||
+      rows(blk + "attn_gate.weight") != valueDim ||
+      rows(blk + "ssm_beta.weight") != nV ||
+      rows(blk + "ssm_alpha.weight") != nV) {
+    throw std::runtime_error("qwen35: unexpected Gated DeltaNet projection "
+                             "shapes in layer " + std::to_string(i));
+  }
+  layer.wqkv = uploadFusedHybrid(
+      reader,
+      {blk + "attn_qkv.weight", blk + "attn_gate.weight",
+       blk + "ssm_beta.weight", blk + "ssm_alpha.weight"},
+      dev);
+  layer.fusedRows = convDim + valueDim + 2 * nV;
+
+  // ssm_conv1d is GGUF [4, conv_dim] (kernel innermost) = row-major
+  // [conv_dim, 4], exactly the layout SsmConv reads.
+  {
+    auto w = reader.read_tensor_f32(blk + "ssm_conv1d.weight");
+    if (w.size() != static_cast<size_t>(convDim) * 4) {
+      throw std::runtime_error("qwen35: ssm_conv1d must be [4, conv_dim]");
+    }
+    layer.ssm_conv = runtime_->createTensor({convDim, 4}, cut::DataType::Float32,
+                                            w.data(), false, dev);
+  }
+  layer.ssm_a = uploadVector(reader.read_tensor_f32(blk + "ssm_a"), dev);
+  layer.ssm_dt = uploadVector(reader.read_tensor_f32(blk + "ssm_dt.bias"), dev);
+  layer.ssm_norm =
+      uploadVector(reader.read_tensor_f32(blk + "ssm_norm.weight"), dev);
+  layer.wo = uploadWeightMaybeQuantized(reader, blk + "ssm_out.weight",
+                                        rows(blk + "ssm_out.weight"),
+                                        cols(blk + "ssm_out.weight"), dev);
+}
+
+void LlamaModel::resetRecurrentState() {
+  rec_states_.resize(config_.n_layers);
+  if (!config_.hybrid)
+    return;
+  const uint32_t convDim = config_.ssm_conv_dim();
+  const uint32_t nV = config_.ssm_n_v_heads, hd = config_.ssm_head_dim;
+  static std::vector<float> zeros;
+  zeros.assign(std::max<size_t>(3ull * convDim,
+                                static_cast<size_t>(nV) * hd * hd),
+               0.0f);
+  for (uint32_t l = 0; l < config_.n_layers; ++l) {
+    if (!layers_[l].recurrent)
+      continue;
+    const size_t dev = layerDevice_[l];
+    // Fresh zero-filled buffers (like resetCache's KV re-allocation); the
+    // cached command buffers are invalidated by the caller.
+    rec_states_[l].conv = runtime_->createTensor(
+        {3, convDim}, cut::DataType::Float32, zeros.data(), false, dev);
+    rec_states_[l].ssm = runtime_->createTensor(
+        {nV, hd, hd}, cut::DataType::Float32, zeros.data(), false, dev);
+  }
+}
+
 void LlamaModel::load(const std::string &gguf_path,
                       cut::Runtime &runtime,
                       uint32_t n_ctx) {
@@ -1148,6 +1342,45 @@ void LlamaModel::load(const std::string &gguf_path,
                                            config_.dim / config_.n_heads);
   config_.kv_dim = config_.head_dim * config_.n_kv_heads;
   config_.n_rep = config_.n_heads / config_.n_kv_heads;
+  config_.rope_dim = config_.head_dim;
+
+  // Hybrid Gated DeltaNet + gated attention (Qwen3.5 family, e.g. Ornith).
+  if (arch == "qwen35") {
+    config_.hybrid = true;
+    config_.rope_dim =
+        meta.get_as<uint32_t>(prefix + "rope.dimension_count", config_.head_dim);
+    config_.full_attn_interval =
+        meta.get_as<uint32_t>(prefix + "full_attention_interval", 4);
+    config_.ssm_n_k_heads = meta.get_as<uint32_t>(prefix + "ssm.group_count", 0);
+    config_.ssm_n_v_heads =
+        meta.get_as<uint32_t>(prefix + "ssm.time_step_rank", 0);
+    config_.ssm_head_dim = meta.get_as<uint32_t>(prefix + "ssm.state_size", 0);
+    const uint32_t convKernel =
+        meta.get_as<uint32_t>(prefix + "ssm.conv_kernel", 4);
+    const uint32_t inner = meta.get_as<uint32_t>(prefix + "ssm.inner_size", 0);
+    // Multi-token-prediction blocks are appended after the main stack; they
+    // only serve speculative drafting, so the forward pass skips them.
+    const uint32_t nextn =
+        meta.get_as<uint32_t>(prefix + "nextn_predict_layers", 0);
+    if (nextn > 0 && nextn < config_.n_layers) {
+      std::cout << "Skipping " << nextn << " MTP (nextn) layer(s)\n";
+      config_.n_layers -= nextn;
+    }
+    if (config_.ssm_head_dim != 128 || convKernel != 4 ||
+        config_.ssm_n_k_heads == 0 ||
+        config_.ssm_n_v_heads % config_.ssm_n_k_heads != 0 ||
+        inner != config_.ssm_value_dim() || config_.full_attn_interval == 0 ||
+        config_.rope_dim > config_.head_dim || config_.rope_dim % 2 != 0) {
+      throw std::runtime_error(
+          "qwen35: unsupported linear-attention geometry (need head size "
+          "128, conv kernel 4, v heads a multiple of k heads)");
+    }
+    std::cout << "Hybrid Gated DeltaNet: full attention every "
+              << config_.full_attn_interval << " layers, ssm heads "
+              << config_.ssm_n_k_heads << "/" << config_.ssm_n_v_heads
+              << " x " << config_.ssm_head_dim << ", rope dims "
+              << config_.rope_dim << "/" << config_.head_dim << "\n";
+  }
 
   // Assign layers to devices (pipeline split via CUT_DEVICE_SPLIT).
   computeLayerPlacement();
@@ -1249,82 +1482,87 @@ void LlamaModel::load(const std::string &gguf_path,
       layer.attn_norm = uploadVector(data, dev);
     }
 
-    // Attention biases (optional, e.g. Qwen2)
-    bool hasBias = reader.has_tensor(blk + "attn_q.bias");
-    if (hasBias) {
-      layer.bq = uploadVector(reader.read_tensor_f32(blk + "attn_q.bias"), dev);
-      layer.bk = uploadVector(reader.read_tensor_f32(blk + "attn_k.bias"), dev);
-      layer.bv = uploadVector(reader.read_tensor_f32(blk + "attn_v.bias"), dev);
-    }
+    if (config_.hybrid) {
+      // Gated attention / Gated DeltaNet mixer + post-attention norm.
+      loadHybridMixer(reader, i);
+    } else {
+      // Attention biases (optional, e.g. Qwen2)
+      bool hasBias = reader.has_tensor(blk + "attn_q.bias");
+      if (hasBias) {
+        layer.bq = uploadVector(reader.read_tensor_f32(blk + "attn_q.bias"), dev);
+        layer.bk = uploadVector(reader.read_tensor_f32(blk + "attn_k.bias"), dev);
+        layer.bv = uploadVector(reader.read_tensor_f32(blk + "attn_v.bias"), dev);
+      }
 
-    // Attention weights — GGUF/GGML dimensions are [cols, rows] (innermost
-    // first). For F16 without bias, build fused QKV directly (single upload +
-    // single transpose) instead of uploading Q/K/V separately. This halves
-    // attention weight GPU memory vs the old approach.
-    {
-      const auto &qi = reader.get_tensor_info(blk + "attn_q.weight");
-      const auto &ki = reader.get_tensor_info(blk + "attn_k.weight");
-      const auto &vi = reader.get_tensor_info(blk + "attn_v.weight");
-      // Prefer Q8 fusion whenever every constituent is Q8-able (native Q8_0
-      // or requantized): quantized weights read ~2x fewer bytes per token
-      // than the fp16-fused path.
-      bool canFuseQ8 = !weightFusionDisabled() && !hasBias &&
-                       isQ8able(qi.type) && isQ8able(ki.type) &&
-                       isQ8able(vi.type);
-      bool canFuse = !weightFusionDisabled() && !hasBias && !canFuseQ8 &&
-                     groupFusable({qi.type, ki.type, vi.type});
+      // Attention weights — GGUF/GGML dimensions are [cols, rows] (innermost
+      // first). For F16 without bias, build fused QKV directly (single upload +
+      // single transpose) instead of uploading Q/K/V separately. This halves
+      // attention weight GPU memory vs the old approach.
+      {
+        const auto &qi = reader.get_tensor_info(blk + "attn_q.weight");
+        const auto &ki = reader.get_tensor_info(blk + "attn_k.weight");
+        const auto &vi = reader.get_tensor_info(blk + "attn_v.weight");
+        // Prefer Q8 fusion whenever every constituent is Q8-able (native Q8_0
+        // or requantized): quantized weights read ~2x fewer bytes per token
+        // than the fp16-fused path.
+        bool canFuseQ8 = !weightFusionDisabled() && !hasBias &&
+                         isQ8able(qi.type) && isQ8able(ki.type) &&
+                         isQ8able(vi.type);
+        bool canFuse = !weightFusionDisabled() && !hasBias && !canFuseQ8 &&
+                       groupFusable({qi.type, ki.type, vi.type});
 
-      if (canFuse) {
-        layer.wqkv.handle = uploadFusedF16(reader,
-                                           {
-                                               blk + "attn_q.weight",
-                                               blk + "attn_k.weight",
-                                               blk + "attn_v.weight",
-                                           },
-                                           dev);
-      } else if (canFuseQ8) {
-        layer.wqkv = uploadFusedQ8(reader,
-                                   {
-                                       blk + "attn_q.weight",
-                                       blk + "attn_k.weight",
-                                       blk + "attn_v.weight",
-                                   },
-                                   dev);
-      } else {
-        // Separate Q/K/V (quantized or biased models)
-        uint32_t qCols = static_cast<uint32_t>(qi.dimensions[0]);
-        uint32_t qRows = static_cast<uint32_t>(qi.dimensions[1]);
-        layer.wq = uploadWeightMaybeQuantized(reader, blk + "attn_q.weight",
-                                              qRows, qCols, dev);
-        {
-          const auto &info = reader.get_tensor_info(blk + "attn_k.weight");
-          layer.wk = uploadWeightMaybeQuantized(
-              reader, blk + "attn_k.weight",
-              static_cast<uint32_t>(info.dimensions[1]),
-              static_cast<uint32_t>(info.dimensions[0]), dev);
-        }
-        {
-          const auto &info = reader.get_tensor_info(blk + "attn_v.weight");
-          layer.wv = uploadWeightMaybeQuantized(
-              reader, blk + "attn_v.weight",
-              static_cast<uint32_t>(info.dimensions[1]),
-              static_cast<uint32_t>(info.dimensions[0]), dev);
+        if (canFuse) {
+          layer.wqkv.handle = uploadFusedF16(reader,
+                                             {
+                                                 blk + "attn_q.weight",
+                                                 blk + "attn_k.weight",
+                                                 blk + "attn_v.weight",
+                                             },
+                                             dev);
+        } else if (canFuseQ8) {
+          layer.wqkv = uploadFusedQ8(reader,
+                                     {
+                                         blk + "attn_q.weight",
+                                         blk + "attn_k.weight",
+                                         blk + "attn_v.weight",
+                                     },
+                                     dev);
+        } else {
+          // Separate Q/K/V (quantized or biased models)
+          uint32_t qCols = static_cast<uint32_t>(qi.dimensions[0]);
+          uint32_t qRows = static_cast<uint32_t>(qi.dimensions[1]);
+          layer.wq = uploadWeightMaybeQuantized(reader, blk + "attn_q.weight",
+                                                qRows, qCols, dev);
+          {
+            const auto &info = reader.get_tensor_info(blk + "attn_k.weight");
+            layer.wk = uploadWeightMaybeQuantized(
+                reader, blk + "attn_k.weight",
+                static_cast<uint32_t>(info.dimensions[1]),
+                static_cast<uint32_t>(info.dimensions[0]), dev);
+          }
+          {
+            const auto &info = reader.get_tensor_info(blk + "attn_v.weight");
+            layer.wv = uploadWeightMaybeQuantized(
+                reader, blk + "attn_v.weight",
+                static_cast<uint32_t>(info.dimensions[1]),
+                static_cast<uint32_t>(info.dimensions[0]), dev);
+          }
         }
       }
-    }
 
-    {
-      const auto &info = reader.get_tensor_info(blk + "attn_output.weight");
-      uint32_t cols = static_cast<uint32_t>(info.dimensions[0]);
-      uint32_t rows = static_cast<uint32_t>(info.dimensions[1]);
-      layer.wo = uploadWeightMaybeQuantized(reader, blk + "attn_output.weight",
-                                            rows, cols, dev);
-    }
+      {
+        const auto &info = reader.get_tensor_info(blk + "attn_output.weight");
+        uint32_t cols = static_cast<uint32_t>(info.dimensions[0]);
+        uint32_t rows = static_cast<uint32_t>(info.dimensions[1]);
+        layer.wo = uploadWeightMaybeQuantized(reader, blk + "attn_output.weight",
+                                              rows, cols, dev);
+      }
 
-    // FFN norm
-    {
-      auto data = reader.read_tensor_f32(blk + "ffn_norm.weight");
-      layer.ffn_norm = uploadVector(data, dev);
+      // FFN norm
+      {
+        auto data = reader.read_tensor_f32(blk + "ffn_norm.weight");
+        layer.ffn_norm = uploadVector(data, dev);
+      }
     }
 
     // FFN weights — for F16, build fused gate+up directly (single upload).
@@ -1496,6 +1734,8 @@ void LlamaModel::load(const std::string &gguf_path,
   // attention computation stays Float32 for numerical stability.
   kv_caches_.resize(config_.n_layers);
   for (uint32_t l = 0; l < config_.n_layers; ++l) {
+    if (layers_[l].recurrent)
+      continue; // Gated DeltaNet layers keep a fixed-size state instead
     const size_t dev = layerDevice_[l];
     kv_caches_[l].k_cache = runtime_->createTensorEmpty(
         {config_.max_seq_len, config_.kv_dim}, cut::DataType::Float16, false,
@@ -1504,6 +1744,7 @@ void LlamaModel::load(const std::string &gguf_path,
         {config_.max_seq_len, config_.kv_dim}, cut::DataType::Float16, false,
         dev);
   }
+  resetRecurrentState();
 
   // Pre-allocate per-device buffers for command buffer reuse.
   // Use mapped (host-visible) memory for small per-token params to avoid
@@ -1511,6 +1752,7 @@ void LlamaModel::load(const std::string &gguf_path,
   runtimeParamsBuffers_.assign(runtime_->deviceCount(), {});
   hiddenBuffers_.assign(runtime_->deviceCount(), {});
   attnOutBuffers_.assign(runtime_->deviceCount(), {});
+  ssmOutBuffers_.assign(runtime_->deviceCount(), {});
   embedOutBuffers_.assign(runtime_->deviceCount(), {});
   for (uint32_t s : segmentStart_) {
     const size_t dev = layerDevice_[s];
@@ -1526,6 +1768,10 @@ void LlamaModel::load(const std::string &gguf_path,
         dev);
     embedOutBuffers_[dev] = runtime_->createTensorEmpty(
         {config_.dim}, cut::DataType::Float16, false, dev);
+    if (config_.hybrid) {
+      ssmOutBuffers_[dev] = runtime_->createTensorEmpty(
+          {1, config_.ssm_value_dim()}, cut::DataType::Float32, false, dev);
+    }
   }
   tokenIdBuffer_ = runtime_->createTensorMapped({1}, cut::DataType::UInt32,
                                                 nullptr, firstDevice_);
@@ -1598,6 +1844,14 @@ void LlamaModel::load(const std::string &gguf_path,
       norms += handleBytes(*runtime_, layers_[l].bv, d);
       kv += handleBytes(*runtime_, kv_caches_[l].k_cache, d);
       kv += handleBytes(*runtime_, kv_caches_[l].v_cache, d);
+      kv += handleBytes(*runtime_, rec_states_[l].conv, d);
+      kv += handleBytes(*runtime_, rec_states_[l].ssm, d);
+      norms += handleBytes(*runtime_, layers_[l].q_norm, d);
+      norms += handleBytes(*runtime_, layers_[l].k_norm, d);
+      norms += handleBytes(*runtime_, layers_[l].ssm_conv, d);
+      norms += handleBytes(*runtime_, layers_[l].ssm_a, d);
+      norms += handleBytes(*runtime_, layers_[l].ssm_dt, d);
+      norms += handleBytes(*runtime_, layers_[l].ssm_norm, d);
     }
     norms += handleBytes(*runtime_, output_norm_, lastDevice_);
     embed = handleBytes(*runtime_, embeddingTable_, firstDevice_);
@@ -1698,9 +1952,14 @@ void LlamaModel::precomputeRoPE() {
 
   for (uint32_t pos = 0; pos < config_.max_seq_len; ++pos) {
     for (uint32_t i = 0; i < half_dim; ++i) {
+      // Partial rotary (rope_dim < head_dim): only the first rope_dim/2
+      // pairs rotate; the loader permuted q/k so that the unrotated dims sit
+      // in the remaining pairs, which get angle 0 (identity).
       float freq =
-          1.0f / std::pow(config_.rope_freq_base,
-                          static_cast<float>(2 * i) / config_.head_dim);
+          2 * i < config_.rope_dim
+              ? 1.0f / std::pow(config_.rope_freq_base,
+                                static_cast<float>(2 * i) / config_.rope_dim)
+              : 0.0f;
       float angle = static_cast<float>(pos) * freq;
       cos_table[pos * half_dim + i] = std::cos(angle);
       sin_table[pos * half_dim + i] = std::sin(angle);
@@ -1754,7 +2013,9 @@ GraphTemplate LlamaModel::buildQKVProjectionGraph(const LlamaLayer &layer,
     // The caller splits Q/K/V using createTensorView after graph execution.
     int32_t qdim = static_cast<int32_t>(config_.n_heads * config_.head_dim);
     int32_t kvdim = static_cast<int32_t>(config_.kv_dim);
-    int32_t total = qdim + 2 * kvdim;
+    // Hybrid layers fuse a different row set (see LlamaLayer::fusedRows).
+    int32_t total = layer.fusedRows ? static_cast<int32_t>(layer.fusedRows)
+                                    : qdim + 2 * kvdim;
 
     // graphWeight dispatches to the quantized 3-input matmul when the
     // fused QKV weight is Q8_0.
@@ -1818,14 +2079,19 @@ LlamaModel::buildAttnOutputResidualGraph(const LlamaLayer &layer,
                                          size_t deviceId) {
   cut::graph::GraphBuilder builder(*runtime_, deviceId);
   int32_t dim = static_cast<int32_t>(config_.dim);
-  int32_t qdim = static_cast<int32_t>(config_.n_heads * config_.head_dim);
+  // Mixer output width: the attention output, or for a Gated DeltaNet layer
+  // the value dim feeding ssm_out (held in wo).
+  int32_t qdim = static_cast<int32_t>(
+      layer.recurrent ? config_.ssm_value_dim()
+                      : config_.n_heads * config_.head_dim);
 
   // Dynamic inputs — each must use a DIFFERENT placeholder tensor so that
   // Operations can distinguish them during graph construction. The attention
   // output is [n_heads*head_dim], which differs from dim for models with an
   // explicit head size — use the per-device attn buffer as its placeholder.
-  auto vAttnOut =
-      builder.input(attnOutBuffers_[deviceId], /*isConstant=*/false);
+  auto vAttnOut = builder.input(layer.recurrent ? ssmOutBuffers_[deviceId]
+                                                : attnOutBuffers_[deviceId],
+                                /*isConstant=*/false);
   auto vHidden = builder.input(layer.ffn_norm, /*isConstant=*/false);
 
   auto attn_2d = builder.ops().reshape(vAttnOut, {1, qdim});
@@ -2086,6 +2352,8 @@ void LlamaModel::splitQKV(const std::vector<cut::Tensor> &qkv,
 
 cut::ComputeHandle LlamaModel::runLayer(uint32_t layerIdx,
                                         const cut::ComputeHandle &hidden) {
+  if (config_.hybrid)
+    return runHybridLayer(layerIdx, hidden);
   auto &lg = layerGraphs_[layerIdx];
   const size_t dev = layerDevice_[layerIdx];
   auto &ops = opsAt(dev);
@@ -2125,6 +2393,128 @@ cut::ComputeHandle LlamaModel::runLayer(uint32_t layerIdx,
       executeGraph(lg.attnOutputResidual, {attnOutBuffers_[dev], hidden}, dev);
   auto ffn_result = executeGraph(lg.ffnResidual, {attn_result[0]}, dev);
   return ffn_result[0];
+}
+
+cut::ComputeHandle LlamaModel::runHybridLayer(uint32_t layerIdx,
+                                              const cut::ComputeHandle &hidden) {
+  auto &lg = layerGraphs_[layerIdx];
+  const auto &layer = layers_[layerIdx];
+  const size_t dev = layerDevice_[layerIdx];
+  auto &ops = opsAt(dev);
+
+  // RMSNorm + fused projection (see LlamaLayer::fusedRows for the layout).
+  cut::ComputeHandle fused = executeGraph(lg.qkvProjection, {hidden}, dev)[0];
+  const uint32_t projStride = (layer.fusedRows + 3) & ~3u;
+
+  cut::ComputeHandle mixerOut;
+  if (layer.recurrent) {
+    const uint32_t convDim = config_.ssm_conv_dim();
+    const uint32_t valueDim = config_.ssm_value_dim();
+    auto &st = rec_states_[layerIdx];
+    auto conv = ops.ssmConv(fused, layer.ssm_conv, st.conv, /*nTokens=*/1,
+                            projStride, /*xOffset=*/0);
+    ops.barrier();
+    mixerOut = ops.gatedDeltaNet(
+        conv, fused, layer.ssm_a, layer.ssm_dt, layer.ssm_norm, st.ssm,
+        /*nTokens=*/1, config_.ssm_n_k_heads, config_.ssm_n_v_heads,
+        /*qkvStride=*/(convDim + 3) & ~3u, projStride,
+        /*zOffset=*/convDim, /*betaOffset=*/convDim + valueDim,
+        /*alphaOffset=*/convDim + valueDim + config_.ssm_n_v_heads,
+        config_.norm_eps, ssmOutBuffers_[dev]);
+    ops.barrier();
+  } else {
+    const uint32_t qdim = config_.n_heads * config_.head_dim;
+    const uint32_t kvdim = config_.kv_dim;
+    // QK-norm in place on the projection, then RoPE + cache write from views.
+    ops.headRMSNorm(fused, layer.q_norm, 1, config_.n_heads, config_.head_dim,
+                    projStride, /*colOffset=*/0, config_.norm_eps);
+    ops.headRMSNorm(fused, layer.k_norm, 1, config_.n_kv_heads,
+                    config_.head_dim, projStride, /*colOffset=*/2 * qdim,
+                    config_.norm_eps);
+    ops.barrier();
+    auto &store = runtime_->store(dev);
+    auto q = store.createTensorView(fused, 0, {qdim}, cut::DataType::Float32);
+    auto k = store.createTensorView(fused, 2 * qdim * sizeof(float), {kvdim},
+                                    cut::DataType::Float32);
+    auto v = store.createTensorView(fused, (2 * qdim + kvdim) * sizeof(float),
+                                    {kvdim}, cut::DataType::Float32);
+    auto &cache = kv_caches_[layerIdx];
+    auto q_roped = ops.fusedRoPEKVWrite(q, k, v, runtimeParamsBuffers_[dev],
+                                        ropeCosGpu_[dev], ropeSinGpu_[dev],
+                                        cache.k_cache, cache.v_cache,
+                                        config_.head_dim);
+    ops.barrier();
+    ops.attention(q_roped, cache.k_cache, cache.v_cache,
+                  runtimeParamsBuffers_[dev], config_.n_heads,
+                  config_.n_kv_heads, config_.head_dim, attnOutBuffers_[dev]);
+    // Output gate: attn *= sigmoid(gate), gate = fused[qdim : 2*qdim].
+    ops.sigmoidGateMul(attnOutBuffers_[dev], fused, 1, qdim, qdim, projStride,
+                       /*gateOffset=*/qdim);
+    ops.barrier();
+    mixerOut = attnOutBuffers_[dev];
+  }
+
+  auto attn_result = executeGraph(lg.attnOutputResidual, {mixerOut, hidden}, dev);
+  auto ffn_result = executeGraph(lg.ffnResidual, {attn_result[0]}, dev);
+  return ffn_result[0];
+}
+
+cut::ComputeHandle
+LlamaModel::prefillHybridMixer(uint32_t layerIdx,
+                               const cut::ComputeHandle &normed,
+                               const cut::ComputeHandle &hidden,
+                               uint32_t N,
+                               const cut::ComputeHandle &posBuf) {
+  const auto &layer = layers_[layerIdx];
+  const size_t dev = layerDevice_[layerIdx];
+  auto &ops = opsAt(dev);
+  auto mm = [&](const cut::ComputeHandle &x, const WeightHandle &w) {
+    return w.isQuantized() ? ops.matmul(x, w.qValues, w.qScales)
+                           : ops.matmul(x, w.handle);
+  };
+
+  // [N, fusedRows] projection; every op below reads it in place.
+  auto fused = mm(normed, layer.wqkv);
+  const uint32_t projStride = (layer.fusedRows + 3) & ~3u;
+  ops.barrier();
+
+  cut::ComputeHandle mixerOut;
+  if (layer.recurrent) {
+    const uint32_t convDim = config_.ssm_conv_dim();
+    const uint32_t valueDim = config_.ssm_value_dim();
+    auto &st = rec_states_[layerIdx];
+    auto conv = ops.ssmConv(fused, layer.ssm_conv, st.conv, N, projStride, 0);
+    ops.barrier();
+    mixerOut = ops.gatedDeltaNet(
+        conv, fused, layer.ssm_a, layer.ssm_dt, layer.ssm_norm, st.ssm, N,
+        config_.ssm_n_k_heads, config_.ssm_n_v_heads, (convDim + 3) & ~3u,
+        projStride, convDim, convDim + valueDim,
+        convDim + valueDim + config_.ssm_n_v_heads, config_.norm_eps);
+  } else {
+    const uint32_t qdim = config_.n_heads * config_.head_dim;
+    const uint32_t kvdim = config_.kv_dim;
+    auto &cache = kv_caches_[layerIdx];
+    ops.headRMSNorm(fused, layer.q_norm, N, config_.n_heads, config_.head_dim,
+                    projStride, 0, config_.norm_eps);
+    ops.headRMSNorm(fused, layer.k_norm, N, config_.n_kv_heads,
+                    config_.head_dim, projStride, 2 * qdim, config_.norm_eps);
+    ops.barrier();
+    ops.batchedKVCacheWrite(fused, fused, cache.k_cache, cache.v_cache, posBuf,
+                            ropeCosGpu_[dev], ropeSinGpu_[dev], N,
+                            config_.n_kv_heads, config_.head_dim,
+                            /*kStride=*/projStride, /*vStride=*/projStride,
+                            /*kOffset=*/2 * qdim,
+                            /*vOffset=*/2 * qdim + kvdim);
+    mixerOut = ops.batchedAttentionReadCache(
+        fused, cache.k_cache, cache.v_cache, posBuf, ropeCosGpu_[dev],
+        ropeSinGpu_[dev], N, config_.n_heads, config_.n_kv_heads,
+        config_.head_dim, /*qStride=*/projStride, /*qOffset=*/0);
+    ops.barrier();
+    ops.sigmoidGateMul(mixerOut, fused, N, qdim, (qdim + 3) & ~3u, projStride,
+                       /*gateOffset=*/qdim);
+  }
+  ops.barrier();
+  return ops.binaryOp(cut::BinaryAdd, mm(mixerOut, layer.wo), hidden);
 }
 
 // ============================================================================
@@ -2418,102 +2808,107 @@ int LlamaModel::prefillBatchedChunk(const std::vector<int> &tokens,
     // --- QKV projection: RMSNorm → batched matmul ---
     auto normed = ops.rmsNorm(hidden, layer.attn_norm, config_.norm_eps);
 
-    // Use the SAME fused weight as the decode path for numerical equivalence.
-    // Fused: one matmul → [N, qdim+2*kvdim], views index Q/K/V per-row.
-    // Separate: 3 matmuls → [N, qdim], [N, kvdim], [N, kvdim].
-    uint32_t total = qdim + 2 * kvdim;
-    uint32_t alignedTotal = (total + 3) & ~3u;
-    uint32_t alignedQdim = (qdim + 3) & ~3u;
-    bool fusedQKV = layer.wqkv.isPresent() && !layer.bq;
-
-    cut::ComputeHandle qBuf, kBuf, vBuf;
-    uint32_t qRowStride, kRowStride, vRowStride;
-    uint32_t qColOff, kColOff, vColOff;
-
-    if (fusedQKV) {
-      auto qkvOut = layer.wqkv.isQuantized()
-                        ? ops.matmul(normed, layer.wqkv.qValues,
-                                     layer.wqkv.qScales)
-                        : ops.matmul(normed, layer.wqkv.handle);
-      qBuf = qkvOut;
-      kBuf = qkvOut;
-      vBuf = qkvOut;
-      qRowStride = kRowStride = vRowStride = alignedTotal;
-      qColOff = 0;
-      kColOff = qdim;
-      vColOff = qdim + kvdim;
+    if (config_.hybrid) {
+      hidden = prefillHybridMixer(l, normed, hidden, N, posBufs[dev]);
     } else {
-      qBuf = layer.wq.isQuantized()
-                 ? ops.matmul(normed, layer.wq.qValues, layer.wq.qScales)
-                 : ops.matmul(normed, layer.wq.handle);
-      kBuf = layer.wk.isQuantized()
-                 ? ops.matmul(normed, layer.wk.qValues, layer.wk.qScales)
-                 : ops.matmul(normed, layer.wk.handle);
-      vBuf = layer.wv.isQuantized()
-                 ? ops.matmul(normed, layer.wv.qValues, layer.wv.qScales)
-                 : ops.matmul(normed, layer.wv.handle);
-      // Row-broadcast: prefill produces [N, qdim]/[N, kvdim] activations while
-      // the bias is a single [qdim]/[kvdim] row, so it must be added to every
-      // one of the N rows. Plain binaryOp requires equal element counts and
-      // throws for N > 1 (decode is fine only because there N == 1).
-      if (layer.bq)
-        qBuf = ops.binaryOpRowBcast(cut::BinaryAdd, qBuf, layer.bq);
-      if (layer.bk)
-        kBuf = ops.binaryOpRowBcast(cut::BinaryAdd, kBuf, layer.bk);
-      if (layer.bv)
-        vBuf = ops.binaryOpRowBcast(cut::BinaryAdd, vBuf, layer.bv);
-      qRowStride = alignedQdim;
-      kRowStride = vRowStride = alignedKvDim;
-      qColOff = kColOff = vColOff = 0;
+
+      // Use the SAME fused weight as the decode path for numerical equivalence.
+      // Fused: one matmul → [N, qdim+2*kvdim], views index Q/K/V per-row.
+      // Separate: 3 matmuls → [N, qdim], [N, kvdim], [N, kvdim].
+      uint32_t total = qdim + 2 * kvdim;
+      uint32_t alignedTotal = (total + 3) & ~3u;
+      uint32_t alignedQdim = (qdim + 3) & ~3u;
+      bool fusedQKV = layer.wqkv.isPresent() && !layer.bq;
+
+      cut::ComputeHandle qBuf, kBuf, vBuf;
+      uint32_t qRowStride, kRowStride, vRowStride;
+      uint32_t qColOff, kColOff, vColOff;
+
+      if (fusedQKV) {
+        auto qkvOut = layer.wqkv.isQuantized()
+                          ? ops.matmul(normed, layer.wqkv.qValues,
+                                       layer.wqkv.qScales)
+                          : ops.matmul(normed, layer.wqkv.handle);
+        qBuf = qkvOut;
+        kBuf = qkvOut;
+        vBuf = qkvOut;
+        qRowStride = kRowStride = vRowStride = alignedTotal;
+        qColOff = 0;
+        kColOff = qdim;
+        vColOff = qdim + kvdim;
+      } else {
+        qBuf = layer.wq.isQuantized()
+                   ? ops.matmul(normed, layer.wq.qValues, layer.wq.qScales)
+                   : ops.matmul(normed, layer.wq.handle);
+        kBuf = layer.wk.isQuantized()
+                   ? ops.matmul(normed, layer.wk.qValues, layer.wk.qScales)
+                   : ops.matmul(normed, layer.wk.handle);
+        vBuf = layer.wv.isQuantized()
+                   ? ops.matmul(normed, layer.wv.qValues, layer.wv.qScales)
+                   : ops.matmul(normed, layer.wv.handle);
+        // Row-broadcast: prefill produces [N, qdim]/[N, kvdim] activations while
+        // the bias is a single [qdim]/[kvdim] row, so it must be added to every
+        // one of the N rows. Plain binaryOp requires equal element counts and
+        // throws for N > 1 (decode is fine only because there N == 1).
+        if (layer.bq)
+          qBuf = ops.binaryOpRowBcast(cut::BinaryAdd, qBuf, layer.bq);
+        if (layer.bk)
+          kBuf = ops.binaryOpRowBcast(cut::BinaryAdd, kBuf, layer.bk);
+        if (layer.bv)
+          vBuf = ops.binaryOpRowBcast(cut::BinaryAdd, vBuf, layer.bv);
+        qRowStride = alignedQdim;
+        kRowStride = vRowStride = alignedKvDim;
+        qColOff = kColOff = vColOff = 0;
+      }
+
+      // Barrier so the attention path's reads of qBuf/kBuf/vBuf see the
+      // just-written matmul outputs. The matmul's output handle differs from
+      // any per-row view's handle, so the barrier tracker can't auto-insert
+      // this for the strided-input batched ops below.
+      ops.barrier();
+
+      // --- Two-dispatch batched attention path ---
+      // Replaces the per-token loop (5N dispatches/layer) with 2 dispatches:
+      // 1. BatchedKVCacheWrite: applies RoPE to K and writes K/V to cache.
+      // 2. BatchedAttentionReadCache: applies RoPE to Q and computes attention
+      //    over the now-populated cache.
+      // The Vulkan auto-barrier between dispatches (both touch kCache/vCache)
+      // ensures D1's writes are visible to D2's reads — fixing the
+      // cross-workgroup race in the old single-dispatch BatchedFusedAttention.
+      ops.batchedKVCacheWrite(kBuf, vBuf, cache.k_cache, cache.v_cache,
+                              posBufs[dev], ropeCosGpu_[dev], ropeSinGpu_[dev],
+                              /*batchSize=*/ N,
+                              /*nKvHeads=*/ config_.n_kv_heads,
+                              /*headDim=*/ config_.head_dim,
+                              /*kStride=*/ kRowStride,
+                              /*vStride=*/ vRowStride,
+                              /*kOffset=*/ kColOff,
+                              /*vOffset=*/ vColOff);
+      auto attnOut = ops.batchedAttentionReadCache(
+          qBuf, cache.k_cache, cache.v_cache, posBufs[dev],
+          ropeCosGpu_[dev], ropeSinGpu_[dev],
+          /*batchSize=*/ N,
+          /*nHeads=*/ config_.n_heads,
+          /*nKvHeads=*/ config_.n_kv_heads,
+          /*headDim=*/ config_.head_dim,
+          /*qStride=*/ qRowStride,
+          /*qOffset=*/ qColOff);
+
+      // Barrier so the output projection reads the views' writes into attnOut.
+      ops.barrier();
+
+      // --- Output projection + residual ---
+      // Tried matmulBinary fusion (would save the BinaryAdd dispatch), but
+      // the extra dataD read in the matmul shader cost more wall-clock than
+      // it saved. See git log for the experiment.
+      cut::ComputeHandle proj;
+      if (layer.wo.isQuantized()) {
+        proj = ops.matmul(attnOut, layer.wo.qValues, layer.wo.qScales);
+      } else {
+        proj = ops.matmul(attnOut, layer.wo.handle);
+      }
+      hidden = ops.binaryOp(cut::BinaryAdd, proj, hidden);
     }
-
-    // Barrier so the attention path's reads of qBuf/kBuf/vBuf see the
-    // just-written matmul outputs. The matmul's output handle differs from
-    // any per-row view's handle, so the barrier tracker can't auto-insert
-    // this for the strided-input batched ops below.
-    ops.barrier();
-
-    // --- Two-dispatch batched attention path ---
-    // Replaces the per-token loop (5N dispatches/layer) with 2 dispatches:
-    // 1. BatchedKVCacheWrite: applies RoPE to K and writes K/V to cache.
-    // 2. BatchedAttentionReadCache: applies RoPE to Q and computes attention
-    //    over the now-populated cache.
-    // The Vulkan auto-barrier between dispatches (both touch kCache/vCache)
-    // ensures D1's writes are visible to D2's reads — fixing the
-    // cross-workgroup race in the old single-dispatch BatchedFusedAttention.
-    ops.batchedKVCacheWrite(kBuf, vBuf, cache.k_cache, cache.v_cache,
-                            posBufs[dev], ropeCosGpu_[dev], ropeSinGpu_[dev],
-                            /*batchSize=*/ N,
-                            /*nKvHeads=*/ config_.n_kv_heads,
-                            /*headDim=*/ config_.head_dim,
-                            /*kStride=*/ kRowStride,
-                            /*vStride=*/ vRowStride,
-                            /*kOffset=*/ kColOff,
-                            /*vOffset=*/ vColOff);
-    auto attnOut = ops.batchedAttentionReadCache(
-        qBuf, cache.k_cache, cache.v_cache, posBufs[dev],
-        ropeCosGpu_[dev], ropeSinGpu_[dev],
-        /*batchSize=*/ N,
-        /*nHeads=*/ config_.n_heads,
-        /*nKvHeads=*/ config_.n_kv_heads,
-        /*headDim=*/ config_.head_dim,
-        /*qStride=*/ qRowStride,
-        /*qOffset=*/ qColOff);
-
-    // Barrier so the output projection reads the views' writes into attnOut.
-    ops.barrier();
-
-    // --- Output projection + residual ---
-    // Tried matmulBinary fusion (would save the BinaryAdd dispatch), but
-    // the extra dataD read in the matmul shader cost more wall-clock than
-    // it saved. See git log for the experiment.
-    cut::ComputeHandle proj;
-    if (layer.wo.isQuantized()) {
-      proj = ops.matmul(attnOut, layer.wo.qValues, layer.wo.qScales);
-    } else {
-      proj = ops.matmul(attnOut, layer.wo.handle);
-    }
-    hidden = ops.binaryOp(cut::BinaryAdd, proj, hidden);
 
     // --- FFN ---
     auto ffnNormed = ops.rmsNorm(hidden, layer.ffn_norm, config_.norm_eps);
@@ -3451,7 +3846,10 @@ void LlamaModel::setProfilingEnabled(bool enabled) {
 }
 
 void LlamaModel::resetCache() {
+  resetRecurrentState();
   for (uint32_t l = 0; l < config_.n_layers; ++l) {
+    if (layers_[l].recurrent)
+      continue;
     const size_t dev = layerDevice_[l];
     // Re-allocate fresh GPU cache buffers (Float16 to match initial allocation)
     kv_caches_[l].k_cache = runtime_->createTensorEmpty(
