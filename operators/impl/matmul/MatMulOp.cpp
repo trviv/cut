@@ -682,6 +682,12 @@ std::string MatMulOpNode::displayName() const {
   default:
     break;
   }
+  // Name the selected quantized kernel so dispatch profiles tell e.g. the
+  // tensor-core GEMM from the scalar fallback.
+  if (format_ == QuantFormat::Q8)
+    name += std::string("[") + getMatMulQ8VariantName(*spec_) + "]";
+  else if (format_ == QuantFormat::Q4)
+    name += std::string("[") + getMatMulQ4VariantName(*spec_) + "]";
   return name;
 }
 
