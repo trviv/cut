@@ -3717,8 +3717,10 @@ float qgemmEpilogue(float r, float d, uint32_t fusion) {
 
 // Row-major Q4 ("Q4NK", exact Q4_K: 6-bit sc/m per block, fp16 d/dmin per
 // 256) against a CPU reference that quantizes A exactly like Q8QuantizeRows:
-// GEMV (M <= 4) and tensor-core GEMM (M = 70, not a tile multiple), every
-// epilogue; plus the strided write into a column range of a wider buffer.
+// GEMV (M <= 4), skinny GEMM (M = 29 / 40: 32- and 64-token tiles) and tiled
+// GEMM (M = 70, not a tile multiple), every epilogue; N = 200 is not a
+// multiple of either kernel's column tile. Plus the strided write into a
+// column range of a wider buffer.
 TEST_F(MatrixOpsTest, MatMulQ4NK_MatchesCPU) {
   if (!runtime_->store().caps().int8Mma) {
     GTEST_SKIP() << "int8 tensor-core GEMM not available on this device";
@@ -3753,7 +3755,7 @@ TEST_F(MatrixOpsTest, MatMulQ4NK_MatchesCPU) {
   auto bufWs = runtime_->createTensor({N, 2 * nb}, DataType::Int8, scm.data());
   auto bufWd = runtime_->createTensor({N, 2 * ns}, DataType::Float16, dm.data());
 
-  for (uint32_t M : {1u, 3u, 70u}) {
+  for (uint32_t M : {1u, 3u, 29u, 40u, 70u}) {
     std::vector<float> a(M * K), dd(M * N), ref(M * N);
     for (auto &v : a) v = dist(gen);
     for (auto &v : dd) v = dist(gen);
@@ -3808,7 +3810,8 @@ TEST_F(MatrixOpsTest, MatMulQ4NK_MatchesCPU) {
 }
 
 // Row-major Q6 ("Q6NK", exact Q6_K: lo/hi planes, int8 scale per 16, fp16 d
-// per 256) against a CPU reference: GEMV and GEMM, every epilogue.
+// per 256) against a CPU reference: GEMV, skinny GEMM (M = 29 / 40) and tiled
+// GEMM, every epilogue.
 TEST_F(MatrixOpsTest, MatMulQ6NK_MatchesCPU) {
   if (!runtime_->store().caps().int8Mma) {
     GTEST_SKIP() << "int8 tensor-core GEMM not available on this device";
@@ -3850,7 +3853,7 @@ TEST_F(MatrixOpsTest, MatMulQ6NK_MatchesCPU) {
   auto bufSc = runtime_->createTensor({N, K / 16}, DataType::Int8, sc.data());
   auto bufD = runtime_->createTensor({N, ns}, DataType::Float16, dH.data());
 
-  for (uint32_t M : {1u, 4u, 70u}) {
+  for (uint32_t M : {1u, 4u, 29u, 40u, 70u}) {
     std::vector<float> a(M * K), dd(M * N), ref(M * N);
     for (auto &v : a) v = dist(gen);
     for (auto &v : dd) v = dist(gen);

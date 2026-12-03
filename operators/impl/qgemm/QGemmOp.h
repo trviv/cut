@@ -83,6 +83,11 @@ private:
 /// the 128 x 128 tile grid already fills the GPU. CUT_NO_SPLITK=1 disables.
 uint32_t qgemmSplitK(uint32_t M, uint32_t N, uint32_t K);
 
+/// Rows up to this (at most 64) run the skinny Q4NK / Q6NK GEMMs (weights as
+/// the m16 tensor-core operand, one 32- or 64-token tile, never split-K)
+/// instead of the tiled ones. CUT_QGEMM_SKINNY=<rows> overrides (0 disables).
+uint32_t qgemmSkinnyMaxRows();
+
 /// The matmul ops below write C into a new [M, N] tensor, or into `out` when
 /// given: then C's rows are `strideC` floats apart (0 = roundUp(N, 4)), which
 /// lets several projections fill disjoint column ranges of one wider buffer
@@ -147,7 +152,9 @@ public:
 
   DataType outputDtype() const override { return DataType::Float32; }
   std::optional<std::vector<uint32_t>> shader() const override;
-  size_t shaderKey() const override { return shaderKeyWith(gemv() ? 3 : 4); }
+  size_t shaderKey() const override {
+    return shaderKeyWith(gemv() ? 3 : !skinny_ ? 4 : M_ <= 32 ? 9 : 10);
+  }
   std::vector<uint32_t> outputShape() const override { return {M_, N_}; }
   ThreadSize dispatchSize() const override;
   std::vector<uint8_t> pushConstants() const override;
@@ -157,6 +164,7 @@ private:
   bool gemv() const { return M_ <= kGemvMaxRows; }
   uint32_t splitK_ = 0, splits_ = 1; ///< split-K: K blocks per slice, slices
   uint32_t M_, N_, K_, scaleAStride_, scaleBStride_, strideC_, fusion_, dmStride_;
+  bool skinny_ = false; ///< skinny GEMM (M <= qgemmSkinnyMaxRows())
 };
 
 /// Matmul over row-major Q6 ("Q6NK") weights, an exact re-encode of GGUF
@@ -186,7 +194,9 @@ public:
 
   DataType outputDtype() const override { return DataType::Float32; }
   std::optional<std::vector<uint32_t>> shader() const override;
-  size_t shaderKey() const override { return shaderKeyWith(gemv() ? 5 : 6); }
+  size_t shaderKey() const override {
+    return shaderKeyWith(gemv() ? 5 : !skinny_ ? 6 : M_ <= 32 ? 11 : 12);
+  }
   std::vector<uint32_t> outputShape() const override { return {M_, N_}; }
   ThreadSize dispatchSize() const override;
   std::vector<uint8_t> pushConstants() const override;
@@ -196,6 +206,7 @@ private:
   uint32_t splitK_ = 0, splits_ = 1; ///< split-K: K blocks per slice, slices
   bool gemv() const { return M_ <= kGemvMaxRows; }
   uint32_t M_, N_, K_, scaleAStride_, strideC_, fusion_, scStride_, dStride_;
+  bool skinny_ = false; ///< skinny GEMM (M <= qgemmSkinnyMaxRows())
 };
 
 } // namespace cut

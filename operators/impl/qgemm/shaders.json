@@ -55,6 +55,44 @@
       }
     },
     {
+      "name": "MatMulQ4I8NKS32",
+      "description": "Skinny int8 tensor-core GEMM for short prompts (weights as the m16 operand, streamed from global into registers; 32-token tiles) over row-major Q4 (Q4NK) weights, fused silu/add/mul epilogue",
+      "dtype_slots": {
+        "combos": [
+          {
+            "input": "Float32",
+            "output": "Float32"
+          }
+        ]
+      },
+      "template": "MatMulQ4I8NKS",
+      "defines": {
+        "SK_MT": 32,
+        "SK_CK": 8,
+        "SK_ST": 2,
+        "SK_KG": 4
+      }
+    },
+    {
+      "name": "MatMulQ4I8NKS64",
+      "description": "Skinny int8 tensor-core GEMM for short prompts (weights as the m16 operand, streamed from global into registers; 64-token tiles) over row-major Q4 (Q4NK) weights, fused silu/add/mul epilogue",
+      "dtype_slots": {
+        "combos": [
+          {
+            "input": "Float32",
+            "output": "Float32"
+          }
+        ]
+      },
+      "template": "MatMulQ4I8NKS",
+      "defines": {
+        "SK_MT": 64,
+        "SK_CK": 4,
+        "SK_ST": 2,
+        "SK_KG": 2
+      }
+    },
+    {
       "name": "GemvQ6NK",
       "description": "Decode GEMV over row-major Q6 (Q6NK, exact GGUF Q6_K re-encode) weights with int8 activations (__dp4a), fused silu/add/mul epilogue",
       "dtype_slots": {
@@ -80,6 +118,44 @@
       "defines": {
         "Q6_KS": 2,
         "Q6_STAGES": 2
+      }
+    },
+    {
+      "name": "MatMulQ6I8NKS32",
+      "description": "Skinny int8 tensor-core GEMM for short prompts (weights as the m16 operand, 32-token tiles) over row-major Q6 (Q6NK) weights, fused silu/add/mul epilogue",
+      "dtype_slots": {
+        "combos": [
+          {
+            "input": "Float32",
+            "output": "Float32"
+          }
+        ]
+      },
+      "template": "MatMulQ6I8NKS",
+      "defines": {
+        "SK_MT": 32,
+        "SK_CK": 8,
+        "SK_ST": 2,
+        "SK_KG": 4
+      }
+    },
+    {
+      "name": "MatMulQ6I8NKS64",
+      "description": "Skinny int8 tensor-core GEMM for short prompts (weights as the m16 operand, 64-token tiles) over row-major Q6 (Q6NK) weights, fused silu/add/mul epilogue",
+      "dtype_slots": {
+        "combos": [
+          {
+            "input": "Float32",
+            "output": "Float32"
+          }
+        ]
+      },
+      "template": "MatMulQ6I8NKS",
+      "defines": {
+        "SK_MT": 64,
+        "SK_CK": 4,
+        "SK_ST": 2,
+        "SK_KG": 2
       }
     },
     {

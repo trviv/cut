@@ -11,8 +11,12 @@ std::optional<std::vector<uint32_t>> compiledQ8QuantizeRows(DataType input, Data
 std::optional<std::vector<uint32_t>> compiledMatMulQ8I8NK(DataType input, DataType output);
 std::optional<std::vector<uint32_t>> compiledGemvQ4NK(DataType input, DataType output);
 std::optional<std::vector<uint32_t>> compiledMatMulQ4I8NK(DataType input, DataType output);
+std::optional<std::vector<uint32_t>> compiledMatMulQ4I8NKS32(DataType input, DataType output);
+std::optional<std::vector<uint32_t>> compiledMatMulQ4I8NKS64(DataType input, DataType output);
 std::optional<std::vector<uint32_t>> compiledGemvQ6NK(DataType input, DataType output);
 std::optional<std::vector<uint32_t>> compiledMatMulQ6I8NK(DataType input, DataType output);
+std::optional<std::vector<uint32_t>> compiledMatMulQ6I8NKS32(DataType input, DataType output);
+std::optional<std::vector<uint32_t>> compiledMatMulQ6I8NKS64(DataType input, DataType output);
 std::optional<std::vector<uint32_t>> compiledRMSNormQ8(DataType input, DataType output);
 std::optional<std::vector<uint32_t>> compiledSplitKReduce(DataType input, DataType output);
 

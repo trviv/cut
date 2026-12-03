@@ -11,6 +11,11 @@ namespace cut {
 
 namespace {
 uint32_t roundUpTo(uint32_t v, uint32_t m) { return (v + m - 1) / m * m; }
+
+// Skinny-GEMM workgroup shapes: token tile and 128 x SK_KG threads of the
+// S32 / S64 variants (keep in sync with their defines in shaders.json).
+uint32_t skinnyTokens(uint32_t M) { return M <= 32 ? 32u : 64u; }
+uint32_t skinnyThreads(uint32_t M) { return M <= 32 ? 512u : 256u; }
 } // namespace
 
 // --- Q8QuantizeRowsOpNode ---
@@ -179,10 +184,11 @@ MatMulQ4NKOpNode::MatMulQ4NKOpNode(TensorStore &store,
   strideC_ = strideC ? strideC : roundUpTo(N_, 4);
   inputs_ = {aValues, aScales, wValues, wScales, wSuper, d ? d : aScales};
   output_ = out ? out : store.createTensorEmpty({M_, N_}, DataType::Float32);
+  skinny_ = !gemv() && M_ <= qgemmSkinnyMaxRows();
   if (splitK > 0 && !gemv()) {
-    if (splitK % 8 != 0 || fusion_ != 0 || out) {
+    if (splitK % 8 != 0 || fusion_ != 0 || out || skinny_) {
       throw std::runtime_error("MatMulQ4NK: split-K needs splitK % 8 == 0, no "
-                               "epilogue and no output override");
+                               "epilogue, no output override and a tiled GEMM");
     }
     splitK_ = splitK;
     splits_ = (K_ / 32 + splitK - 1) / splitK;
@@ -192,13 +198,21 @@ MatMulQ4NKOpNode::MatMulQ4NKOpNode(TensorStore &store,
 }
 
 std::optional<std::vector<uint32_t>> MatMulQ4NKOpNode::shader() const {
-  return gemv() ? compiledGemvQ4NK(DataType::Float32, DataType::Float32)
-                : compiledMatMulQ4I8NK(DataType::Float32, DataType::Float32);
+  if (gemv())
+    return compiledGemvQ4NK(DataType::Float32, DataType::Float32);
+  if (skinny_)
+    return M_ <= 32
+               ? compiledMatMulQ4I8NKS32(DataType::Float32, DataType::Float32)
+               : compiledMatMulQ4I8NKS64(DataType::Float32, DataType::Float32);
+  return compiledMatMulQ4I8NK(DataType::Float32, DataType::Float32);
 }
 
 ThreadSize MatMulQ4NKOpNode::dispatchSize() const {
   if (gemv())
     return {roundUpTo(N_, kGemvBlockRows) / kGemvBlockRows * 32, M_ * 4, 1};
+  if (skinny_)
+    return {roundUpTo(N_, 64) / 64 * skinnyThreads(M_),
+            roundUpTo(M_, skinnyTokens(M_)) / skinnyTokens(M_), splits_};
   return {roundUpTo(M_, 128) / 128 * 256, roundUpTo(N_, 128) / 128, splits_};
 }
 
@@ -218,10 +232,22 @@ std::vector<uint8_t> MatMulQ4NKOpNode::pushConstants() const {
 
 std::string MatMulQ4NKOpNode::displayName() const {
   static const char *kFusion[] = {"", "Silu", "Add", "Mul"};
-  return std::string(gemv() ? "GemvQ4NK" : "MatMulQ4I8NK") + kFusion[fusion_];
+  if (gemv())
+    return std::string("GemvQ4NK") + kFusion[fusion_];
+  return std::string(skinny_ ? "MatMulQ4I8NKS" : "MatMulQ4I8NK") +
+         kFusion[fusion_];
 }
 
 // --- Split-K ---
+
+uint32_t qgemmSkinnyMaxRows() {
+  static const uint32_t rows = [] {
+    const char *env = std::getenv("CUT_QGEMM_SKINNY");
+    return env ? std::min<uint32_t>(64, static_cast<uint32_t>(std::atoi(env)))
+               : 64u;
+  }();
+  return rows;
+}
 
 uint32_t qgemmSplitK(uint32_t M, uint32_t N, uint32_t K) {
   static const bool off = std::getenv("CUT_NO_SPLITK") != nullptr;
@@ -351,10 +377,11 @@ MatMulQ6NKOpNode::MatMulQ6NKOpNode(TensorStore &store,
   dStride_ = roundUpTo(K_ / 256, 4);
   inputs_ = {aValues, aScales, lo, hi, sc, d, dTensor ? dTensor : aScales};
   output_ = out ? out : store.createTensorEmpty({M_, N_}, DataType::Float32);
+  skinny_ = !gemv() && M_ <= qgemmSkinnyMaxRows();
   if (splitK > 0 && !gemv()) {
-    if (splitK % 8 != 0 || fusion_ != 0 || out) {
+    if (splitK % 8 != 0 || fusion_ != 0 || out || skinny_) {
       throw std::runtime_error("MatMulQ6NK: split-K needs splitK % 8 == 0, no "
-                               "epilogue and no output override");
+                               "epilogue, no output override and a tiled GEMM");
     }
     splitK_ = splitK;
     splits_ = (K_ / 32 + splitK - 1) / splitK;
@@ -364,13 +391,21 @@ MatMulQ6NKOpNode::MatMulQ6NKOpNode(TensorStore &store,
 }
 
 std::optional<std::vector<uint32_t>> MatMulQ6NKOpNode::shader() const {
-  return gemv() ? compiledGemvQ6NK(DataType::Float32, DataType::Float32)
-                : compiledMatMulQ6I8NK(DataType::Float32, DataType::Float32);
+  if (gemv())
+    return compiledGemvQ6NK(DataType::Float32, DataType::Float32);
+  if (skinny_)
+    return M_ <= 32
+               ? compiledMatMulQ6I8NKS32(DataType::Float32, DataType::Float32)
+               : compiledMatMulQ6I8NKS64(DataType::Float32, DataType::Float32);
+  return compiledMatMulQ6I8NK(DataType::Float32, DataType::Float32);
 }
 
 ThreadSize MatMulQ6NKOpNode::dispatchSize() const {
   if (gemv())
     return {roundUpTo(N_, kGemvBlockRows) / kGemvBlockRows * 32, M_ * 4, 1};
+  if (skinny_)
+    return {roundUpTo(N_, 64) / 64 * skinnyThreads(M_),
+            roundUpTo(M_, skinnyTokens(M_)) / skinnyTokens(M_), splits_};
   return {roundUpTo(M_, 128) / 128 * 256, roundUpTo(N_, 128) / 128, splits_};
 }
 
@@ -390,7 +425,10 @@ std::vector<uint8_t> MatMulQ6NKOpNode::pushConstants() const {
 
 std::string MatMulQ6NKOpNode::displayName() const {
   static const char *kFusion[] = {"", "Silu", "Add", "Mul"};
-  return std::string(gemv() ? "GemvQ6NK" : "MatMulQ6I8NK") + kFusion[fusion_];
+  if (gemv())
+    return std::string("GemvQ6NK") + kFusion[fusion_];
+  return std::string(skinny_ ? "MatMulQ6I8NKS" : "MatMulQ6I8NK") +
+         kFusion[fusion_];
 }
 
 } // namespace cut

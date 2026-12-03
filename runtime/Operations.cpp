@@ -1272,7 +1272,9 @@ Tensor Operations::matmulQ4NK(const Tensor &aValues,
   const uint32_t M = aShape[0], K = aShape[1];
   const uint32_t N = store_->getTensor(wValues).getShape()[0];
   if (M > MatMulQ4NKOpNode::kGemvMaxRows) {
-    if (const uint32_t ks = qgemmSplitK(M, N, K)) {
+    // The skinny GEMMs (short prompts) are never split.
+    const uint32_t ks = M <= qgemmSkinnyMaxRows() ? 0u : qgemmSplitK(M, N, K);
+    if (ks) {
       auto node = std::make_unique<MatMulQ4NKOpNode>(
           *store_, aValues, aScales, wValues, wScales, wSuper, 0, Tensor{},
           Tensor{}, 0, ks);
@@ -1313,7 +1315,9 @@ Tensor Operations::matmulQ6NK(const Tensor &aValues,
   const uint32_t M = aShape[0], K = aShape[1];
   const uint32_t N = store_->getTensor(lo).getShape()[0];
   if (M > MatMulQ6NKOpNode::kGemvMaxRows) {
-    if (const uint32_t ks = qgemmSplitK(M, N, K)) {
+    // The skinny GEMMs (short prompts) are never split.
+    const uint32_t ks = M <= qgemmSkinnyMaxRows() ? 0u : qgemmSplitK(M, N, K);
+    if (ks) {
       auto node = std::make_unique<MatMulQ6NKOpNode>(
           *store_, aValues, aScales, lo, hi, sc, d, 0, Tensor{}, Tensor{}, 0, ks);
       Tensor partial = node->output();
