@@ -372,6 +372,27 @@ void Runtime::eagerSubmit(size_t deviceId) {
   // pendingCommands stays true — cleared by flushPendingCommands().
 }
 
+void Runtime::submitPipelined(size_t deviceId) {
+  if (devices_.empty()) {
+    return;
+  }
+  auto &ctx = device(deviceId);
+  if (!ctx.pendingCommands || !ctx.interface->hasActiveCommandBuffer()) {
+    return;
+  }
+  ComputeHandle cmd = ctx.interface->submit();
+  if (ctx.pendingCmd) {
+    ctx.interface->wait(ctx.pendingCmd);
+  }
+  // Dropping the previous handle releases its command buffer and with it the
+  // last references to the buffers only that submission used.
+  ctx.pendingCmd = std::move(cmd);
+  // Vulkan orders a later submission's reads after an earlier one's writes
+  // only through a barrier; open the next command buffer with one. (CUDA
+  // submissions are ordered by the backend; the barrier is free there.)
+  encodeBarrier(deviceId);
+}
+
 void Runtime::flushPendingCommands(size_t deviceId) {
   if (devices_.empty()) {
     return;
@@ -379,6 +400,14 @@ void Runtime::flushPendingCommands(size_t deviceId) {
   auto &ctx = device(deviceId);
   if (!ctx.pendingCommands) {
     return;
+  }
+
+  if (ctx.pendingCmd && ctx.interface->hasActiveCommandBuffer()) {
+    // Work recorded after an earlier non-blocking submit: submit it too.
+    // Submissions run in order, so waiting for the newest covers both.
+    ComputeHandle tail = ctx.interface->submit();
+    ctx.interface->wait(ctx.pendingCmd);
+    ctx.pendingCmd = std::move(tail);
   }
 
   if (ctx.pendingCmd) {

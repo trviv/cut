@@ -210,6 +210,12 @@ public:
    */
   ComputeHandle submit();
 
+  /// True while a command buffer is recording (something was encoded since
+  /// the last submit).
+  bool hasActiveCommandBuffer() const {
+    return static_cast<bool>(activeCommandBuffer_);
+  }
+
   /**
    * Ends recording and submits the command buffer marked as reusable.
    * The returned handle can be passed to resubmit() for subsequent executions.

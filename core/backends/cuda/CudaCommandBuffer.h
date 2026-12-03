@@ -38,10 +38,20 @@ public:
   /// holder re-records it, which overwrites the state cuEventElapsedTime reads.
   void release(unsigned int flags, CUevent event);
 
+  /// The context's submission-order event. Command buffers launch on
+  /// round-robin streams, so two submissions in flight at once (the host
+  /// submits the next before waiting for the previous) would otherwise run
+  /// unordered. Each submission's stream waits on this event before its first
+  /// kernel and records it after its last, which gives the in-order semantics
+  /// of a single Vulkan queue. cuStreamWaitEvent captures the event's state at
+  /// call time, so re-recording it later is safe.
+  CUevent orderEvent();
+
 private:
   std::vector<CUevent> &listFor(unsigned int flags);
 
   CUcontext context_;
+  CUevent orderEvent_ = nullptr;
   std::vector<CUevent> timing_;  ///< CU_EVENT_DEFAULT
   std::vector<CUevent> untimed_; ///< CU_EVENT_DISABLE_TIMING
 };

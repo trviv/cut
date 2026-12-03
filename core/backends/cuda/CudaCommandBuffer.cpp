@@ -29,6 +29,17 @@ CudaEventPool::~CudaEventPool() {
     }
     list->clear();
   }
+  if (orderEvent_ != nullptr) {
+    cuEventDestroy(orderEvent_);
+    orderEvent_ = nullptr;
+  }
+}
+
+CUevent CudaEventPool::orderEvent() {
+  if (orderEvent_ == nullptr) {
+    CU_CHECK(cuEventCreate(&orderEvent_, CU_EVENT_DISABLE_TIMING));
+  }
+  return orderEvent_;
 }
 
 std::vector<CUevent> &CudaEventPool::listFor(unsigned int flags) {
@@ -263,6 +274,11 @@ void CudaCommandBuffer::end() {
   if (isProfilingEnabled())
     settleAndRecycleTimingSlots();
 
+  // Run after every earlier submission on this context (see orderEvent()).
+  // Must precede any stream capture below: a wait inside a capture would turn
+  // into a dependency of the captured graph.
+  CU_CHECK(cuStreamWaitEvent(stream_, events_.orderEvent(), 0));
+
   // Reusable CBs (cached decode/prefill segments, resubmitted every token)
   // capture their kernel sequence once and replay it with a single
   // cuGraphLaunch — eliminating ~hundreds of per-token driver launch calls and
@@ -280,6 +296,7 @@ void CudaCommandBuffer::end() {
     }
     CU_CHECK(cuGraphLaunch(graphExec_, stream_));
     CU_CHECK(cuEventRecord(doneEvent_, stream_));
+    CU_CHECK(cuEventRecord(events_.orderEvent(), stream_));
     ended_ = true;
     return;
   }
@@ -303,6 +320,7 @@ void CudaCommandBuffer::end() {
     CU_CHECK(cuEventRecord(spanStop_, stream_));
   }
   CU_CHECK(cuEventRecord(doneEvent_, stream_));
+  CU_CHECK(cuEventRecord(events_.orderEvent(), stream_));
   ended_ = true;
 }
 
@@ -352,8 +370,10 @@ void CudaCommandBuffer::resubmit() {
     // updated by the caller before this call, so the replayed kernels read the
     // current values.
     CudaContextGuard guard(context_);
+    CU_CHECK(cuStreamWaitEvent(stream_, events_.orderEvent(), 0));
     CU_CHECK(cuGraphLaunch(graphExec_, stream_));
     CU_CHECK(cuEventRecord(doneEvent_, stream_));
+    CU_CHECK(cuEventRecord(events_.orderEvent(), stream_));
     return;
   }
   end();

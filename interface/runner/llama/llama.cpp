@@ -2897,15 +2897,25 @@ int LlamaModel::prefill(const std::vector<int> &tokens) {
   return static_cast<int>(best);
 }
 
+// Debug knob: CUT_PREFILL_ONE_SUBMIT=1 records a whole prefill chunk into a
+// single submission (the old behavior) instead of submitting per layer.
+static bool pipelinedPrefill() {
+  static const bool off = std::getenv("CUT_PREFILL_ONE_SUBMIT") != nullptr;
+  return !off;
+}
+
 int LlamaModel::prefillBatched(const std::vector<int> &tokens) {
-  // Long prompts run in chunks: one batched pass records every layer's
-  // [N, *] intermediates into a single submission, so its memory grows with N
-  // (a 1500-token prompt overflowed 24 GB with a 9B model). Each chunk is
-  // submitted on its own; the KV cache and recurrent state carry over.
-  // CUT_PREFILL_CHUNK sets the chunk size (0 = never split).
+  // Long prompts can run in chunks; the KV cache and recurrent state carry
+  // over between them. Chunking used to bound memory, back when one batched
+  // pass recorded every layer's [N, *] intermediates into a single submission
+  // (a 1500-token prompt overflowed 24 GB with a 9B model). Since prefill
+  // submits per layer (pipelinedPrefill), memory is ~two layers of
+  // intermediates whatever N, and a larger M only makes the GEMMs faster
+  // (1480 tokens on a 3090: 5576 tok/s at 512-token chunks, 5978 unsplit, for
+  // +0.36 GB peak). CUT_PREFILL_CHUNK sets the chunk size (0 = never split).
   static const uint32_t kChunk = [] {
     const char *env = std::getenv("CUT_PREFILL_CHUNK");
-    return env ? static_cast<uint32_t>(std::strtoul(env, nullptr, 10)) : 512u;
+    return env ? static_cast<uint32_t>(std::strtoul(env, nullptr, 10)) : 2048u;
   }();
   const uint32_t total = static_cast<uint32_t>(tokens.size());
   if (kChunk == 0 || total <= kChunk)
@@ -3093,6 +3103,16 @@ int LlamaModel::prefillBatchedChunk(const std::vector<int> &tokens,
     // Down projection + residual
     hidden =
         proj(dev, gateUpResult, gateUpQ, layer.w_down, /*add*/ 2, hidden);
+
+    // Hand the layer to the GPU and retire the one before it, so its [N, *]
+    // intermediates go back to the buffer pool for the next layer to reuse.
+    // Recording everything into one submission instead keeps every layer's
+    // intermediates alive until the end: ~10 GB at N = 1500 on a 9B model,
+    // and the pool overflow then cost ~190 ms of cuMemFree per prefill.
+    if (pipelinedPrefill()) {
+      ops.flush();
+      runtime_->submitPipelined(dev);
+    }
   }
 
   auto tAfterLayers = std::chrono::high_resolution_clock::now();

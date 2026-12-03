@@ -334,6 +334,15 @@ public:
   /// The GPU starts working immediately; call flushPendingCommands() to wait.
   void eagerSubmit(size_t deviceId = 0);
 
+  /// Submits what has been recorded so far without waiting for it, then waits
+  /// for the submission before it (if any). Long recordings (a batched
+  /// prefill) call this between stages: the GPU runs stage i while the host
+  /// records stage i+1, and the command buffer of stage i-1 is retired, which
+  /// returns its transient buffers to the allocator's pool for stage i+1 to
+  /// reuse. Without it every stage's intermediates stay referenced until the
+  /// whole recording completes. Submissions execute in submission order.
+  void submitPipelined(size_t deviceId = 0);
+
   /// Encode an explicit compute-to-compute pipeline barrier.
   void encodeBarrier(size_t deviceId = 0);
 
