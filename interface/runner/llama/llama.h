@@ -95,6 +95,13 @@ struct WeightHandle {
   }
 };
 
+/// One same-format slice of a fused projection: output rows
+/// [rowOffset, rowOffset + rows) come from w.
+struct FusedSegment {
+  uint32_t rowOffset = 0;
+  WeightHandle w;
+};
+
 /// Per-layer weight handles stored on GPU.
 struct LlamaLayer {
   // Attention norm
@@ -134,6 +141,11 @@ struct LlamaLayer {
   // Gated DeltaNet layers: wqkv is the fused input projection
   // [conv qkv | z | beta | alpha] and wo is ssm_out.
   uint32_t fusedRows = 0;
+  // Native-format split of wqkv (then wqkv is empty): consecutive Q4_K /
+  // Q6_K constituents of the fused projection kept in their own formats
+  // (Q4_NK / Q6_NK) instead of all requantized to Q8_0. Each segment writes
+  // its rows of the shared [M, fusedRows] output (projFused()).
+  std::vector<FusedSegment> wqkvSegs;
   bool recurrent = false;              // Gated DeltaNet layer
   cut::ComputeHandle q_norm, k_norm;   // [head_dim] QK-norm weights
   cut::ComputeHandle ssm_conv;         // [conv_dim, 4] depthwise conv weight
@@ -513,13 +525,38 @@ private:
                           const cut::ComputeHandle &out = {},
                           uint32_t strideC = 0);
 
+  /// RMSNorm of x by weight, quantized straight into xq for the int8 kernels
+  /// (one fused dispatch instead of rmsNorm + quantizeRowsQ8). Returns false,
+  /// leaving xq empty, when the device or row length does not support it;
+  /// callers only use it when every consumer of the normed rows is native.
+  bool normQuantized(size_t deviceId, const cut::ComputeHandle &x,
+                     const cut::ComputeHandle &weight, QuantizedActs &xq);
+
+  /// The layer's fused input projection: proj() of wqkv, or of each of its
+  /// wqkvSegs into one shared [M, fusedRows] buffer.
+  cut::ComputeHandle projFused(size_t deviceId,
+                               const cut::ComputeHandle &x,
+                               QuantizedActs &xq,
+                               const LlamaLayer &layer);
+
+  /// Native-format split of a fused projection (see LlamaLayer::wqkvSegs).
+  /// Empty when any constituent is not a re-encodable Q4_K / Q6_K tensor or
+  /// a segment would start off a 256-byte view boundary.
+  std::vector<FusedSegment> uploadFusedNative(
+      const GGUFReader &reader,
+      const std::vector<std::string> &names,
+      size_t deviceId,
+      const std::vector<std::vector<uint32_t>> &rowPerms = {});
+
   /// prefillBatched mixer for one hybrid layer over N tokens: returns the
   /// hidden state after the mixer + residual (FFN not included).
+  /// normedQ: normed already quantized (see normQuantized), or null.
   cut::ComputeHandle prefillHybridMixer(uint32_t layerIdx,
                                         const cut::ComputeHandle &normed,
                                         const cut::ComputeHandle &hidden,
                                         uint32_t N,
-                                        const cut::ComputeHandle &posBuf);
+                                        const cut::ComputeHandle &posBuf,
+                                        const QuantizedActs *normedQ = nullptr);
 
   /// Operations for a given device id.
   cut::Operations &opsAt(size_t deviceId) const;

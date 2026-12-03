@@ -3,6 +3,7 @@
 #include "Operations.h"
 #include "Runtime.h"
 #include "impl/dequant/DequantOp.h"
+#include "impl/qgemm/QGemmOp.h"
 #include "model_report.h"
 
 #include <algorithm>
@@ -421,6 +422,8 @@ void LlamaModel::demoteLayerWeights(LlamaLayer &layer, size_t deviceId) {
   demoteWeight(layer.wv, deviceId);
   demoteWeight(layer.wo, deviceId);
   demoteWeight(layer.wqkv, deviceId);
+  for (auto &seg : layer.wqkvSegs)
+    demoteWeight(seg.w, deviceId);
   demoteWeight(layer.w_gate, deviceId);
   demoteWeight(layer.w_up, deviceId);
   demoteWeight(layer.w_down, deviceId);
@@ -1330,10 +1333,11 @@ void LlamaModel::loadHybridMixer(const GGUFReader &reader, uint32_t i) {
       for (uint32_t p = 0; p < D; ++p)
         kPerm[h * D + p] = h * D + headPerm[p];
 
-    layer.wqkv = uploadFusedHybrid(
-        reader,
-        {blk + "attn_q.weight", blk + "attn_k.weight", blk + "attn_v.weight"},
-        dev, {qPerm, kPerm, {}});
+    const std::vector<std::string> qkvNames = {
+        blk + "attn_q.weight", blk + "attn_k.weight", blk + "attn_v.weight"};
+    layer.wqkvSegs = uploadFusedNative(reader, qkvNames, dev, {qPerm, kPerm, {}});
+    if (layer.wqkvSegs.empty())
+      layer.wqkv = uploadFusedHybrid(reader, qkvNames, dev, {qPerm, kPerm, {}});
     layer.fusedRows = 2 * nH * D + 2 * nKV * D;
 
     auto permuted = [&](const std::string &name) {
@@ -1364,11 +1368,12 @@ void LlamaModel::loadHybridMixer(const GGUFReader &reader, uint32_t i) {
     throw std::runtime_error("qwen35: unexpected Gated DeltaNet projection "
                              "shapes in layer " + std::to_string(i));
   }
-  layer.wqkv = uploadFusedHybrid(
-      reader,
-      {blk + "attn_qkv.weight", blk + "attn_gate.weight",
-       blk + "ssm_beta.weight", blk + "ssm_alpha.weight"},
-      dev);
+  const std::vector<std::string> inNames = {
+      blk + "attn_qkv.weight", blk + "attn_gate.weight",
+      blk + "ssm_beta.weight", blk + "ssm_alpha.weight"};
+  layer.wqkvSegs = uploadFusedNative(reader, inNames, dev);
+  if (layer.wqkvSegs.empty())
+    layer.wqkv = uploadFusedHybrid(reader, inNames, dev);
   layer.fusedRows = convDim + valueDim + 2 * nV;
 
   // ssm_conv1d is GGUF [4, conv_dim] (kernel innermost) = row-major
@@ -1982,6 +1987,8 @@ void LlamaModel::load(const std::string &gguf_path,
       attnW += weightBytes(*runtime_, layers_[l].wv, d);
       attnW += weightBytes(*runtime_, layers_[l].wo, d);
       attnW += weightBytes(*runtime_, layers_[l].wqkv, d);
+      for (const auto &seg : layers_[l].wqkvSegs)
+        attnW += weightBytes(*runtime_, seg.w, d);
       ffnW += weightBytes(*runtime_, layers_[l].w_gate, d);
       ffnW += weightBytes(*runtime_, layers_[l].w_up, d);
       ffnW += weightBytes(*runtime_, layers_[l].w_down, d);
@@ -2055,8 +2062,11 @@ void LlamaModel::load(const std::string &gguf_path,
     std::vector<cut::graph::NamedGraph> graphs;
     if (!layerGraphs_.empty()) {
       auto &lg = layerGraphs_[0];
-      graphs.push_back({"QKV Projection", &lg.qkvProjection.preOptGraph,
-                        lg.qkvProjection.graph.get(), &lg.qkvProjection.stats});
+      if (lg.qkvProjection.graph) {
+        graphs.push_back({"QKV Projection", &lg.qkvProjection.preOptGraph,
+                          lg.qkvProjection.graph.get(),
+                          &lg.qkvProjection.stats});
+      }
       if (lg.attnOutputResidual.graph) {
         graphs.push_back({"Attention Output + Residual",
                           &lg.attnOutputResidual.preOptGraph,
@@ -2405,11 +2415,15 @@ void LlamaModel::buildGraphTemplates() {
   if (config_.n_layers > 0) {
     layerGraphs_.resize(config_.n_layers);
 
-    auto qkvTpl = buildQKVProjectionGraph(layers_[0], layerDevice_[0]);
-    for (const auto &stat : qkvTpl.stats) {
-      totalOptimizations[stat.name] += stat.runCount;
+    // Layers whose fused projection is split into native segments run it
+    // through projFused() (see runHybridLayer); the graph cannot read them.
+    if (layers_[0].wqkvSegs.empty()) {
+      auto qkvTpl = buildQKVProjectionGraph(layers_[0], layerDevice_[0]);
+      for (const auto &stat : qkvTpl.stats) {
+        totalOptimizations[stat.name] += stat.runCount;
+      }
+      layerGraphs_[0].qkvProjection = std::move(qkvTpl);
     }
-    layerGraphs_[0].qkvProjection = std::move(qkvTpl);
 
     // Layers holding Q4_NK weights run their output projection and FFN
     // through proj() (see runHybridLayer); the graphs cannot read Q4_NK.
@@ -2436,8 +2450,9 @@ void LlamaModel::buildGraphTemplates() {
 
     // Build remaining layers (reuse same patterns, multiply stats)
     for (uint32_t i = 1; i < config_.n_layers; ++i) {
-      layerGraphs_[i].qkvProjection =
-          buildQKVProjectionGraph(layers_[i], layerDevice_[i]);
+      if (layers_[i].wqkvSegs.empty())
+        layerGraphs_[i].qkvProjection =
+            buildQKVProjectionGraph(layers_[i], layerDevice_[i]);
       if (layerDirect_[i])
         continue;
       layerGraphs_[i].attnOutputResidual =
@@ -2591,7 +2606,17 @@ cut::ComputeHandle LlamaModel::runHybridLayer(uint32_t layerIdx,
   auto &ops = opsAt(dev);
 
   // RMSNorm + fused projection (see LlamaLayer::fusedRows for the layout).
-  cut::ComputeHandle fused = executeGraph(lg.qkvProjection, {hidden}, dev)[0];
+  cut::ComputeHandle fused;
+  if (!layer.wqkvSegs.empty()) {
+    // Every segment is native, so the normed row is only ever quantized.
+    QuantizedActs normedQ;
+    cut::ComputeHandle normed = hidden;
+    if (!normQuantized(dev, hidden, layer.attn_norm, normedQ))
+      normed = ops.rmsNorm(hidden, layer.attn_norm, config_.norm_eps);
+    fused = projFused(dev, normed, normedQ, layer);
+  } else {
+    fused = executeGraph(lg.qkvProjection, {hidden}, dev)[0];
+  }
   const uint32_t projStride = (layer.fusedRows + 3) & ~3u;
 
   cut::ComputeHandle mixerOut;
@@ -2645,7 +2670,10 @@ cut::ComputeHandle LlamaModel::runHybridLayer(uint32_t layerIdx,
     // epilogues fused into the projections.
     QuantizedActs mixerQ, ffnQ, gateUpQ;
     auto h = proj(dev, mixerOut, mixerQ, layer.wo, /*add*/ 2, hidden);
-    auto normed = ops.rmsNorm(h, layer.ffn_norm, config_.norm_eps);
+    cut::ComputeHandle normed = h;
+    if (!(layer.w_gate.isNativeOnly() && layer.w_up.isNativeOnly() &&
+          normQuantized(dev, h, layer.ffn_norm, ffnQ)))
+      normed = ops.rmsNorm(h, layer.ffn_norm, config_.norm_eps);
     auto gate = proj(dev, normed, ffnQ, layer.w_gate, /*silu*/ 1);
     auto gateUp = proj(dev, normed, ffnQ, layer.w_up, /*mul*/ 3, gate);
     auto out = proj(dev, gateUp, gateUpQ, layer.w_down, /*add*/ 2, h);
@@ -2703,6 +2731,154 @@ WeightHandle LlamaModel::uploadQ6NK(const std::vector<uint8_t> &raw,
   wh.qCols = K;
   wh.quantType = WeightHandle::QuantType::Q6_NK;
   return wh;
+}
+
+bool LlamaModel::normQuantized(size_t deviceId, const cut::ComputeHandle &x,
+                               const cut::ComputeHandle &weight,
+                               QuantizedActs &xq) {
+  static const bool off = std::getenv("CUT_NO_NORM_Q8") != nullptr;
+  if (off || !runtime_->store(deviceId).caps().int8Mma ||
+      !cut::RMSNormQ8OpNode::supported(config_.dim))
+    return false;
+  auto q = opsAt(deviceId).rmsNormQ8(x, weight, config_.norm_eps);
+  xq.values = q.first;
+  xq.scales = q.second;
+  return true;
+}
+
+cut::ComputeHandle LlamaModel::projFused(size_t deviceId,
+                                         const cut::ComputeHandle &x,
+                                         QuantizedActs &xq,
+                                         const LlamaLayer &layer) {
+  if (layer.wqkvSegs.empty())
+    return proj(deviceId, x, xq, layer.wqkv);
+  auto &store = runtime_->store(deviceId);
+  const auto xShape = store.getTensor(x).getShape();
+  const uint32_t M = xShape.size() == 2 ? xShape[0] : 1;
+  const uint32_t stride = (layer.fusedRows + 3) & ~3u;
+  auto out = store.createTensorEmpty({M, layer.fusedRows}, cut::DataType::Float32);
+  for (const auto &seg : layer.wqkvSegs) {
+    const uint32_t rows = store.getTensor(seg.w.qValues).getShape()[0];
+    auto view = store.createTensorView(out, seg.rowOffset * sizeof(float),
+                                       {(M - 1) * stride + rows},
+                                       cut::DataType::Float32);
+    proj(deviceId, x, xq, seg.w, 0, {}, view, stride);
+  }
+  return out;
+}
+
+std::vector<FusedSegment> LlamaModel::uploadFusedNative(
+    const GGUFReader &reader,
+    const std::vector<std::string> &names,
+    size_t deviceId,
+    const std::vector<std::vector<uint32_t>> &rowPerms) {
+  static const bool off = std::getenv("CUT_NO_FUSED_SPLIT") != nullptr;
+  if (off || requantDisabled())
+    return {};
+  // Every constituent must re-encode exactly; a group starts wherever the
+  // format changes.
+  std::vector<GGMLType> types;
+  uint32_t K = 0;
+  for (const auto &name : names) {
+    const auto &info = reader.get_tensor_info(name);
+    const uint32_t cols = static_cast<uint32_t>(info.dimensions[0]);
+    if (K == 0)
+      K = cols;
+    const bool ok = cols == K && K % 256 == 0 &&
+                    ((info.type == GGMLType::Q4_K && useQ4NK(name, deviceId)) ||
+                     (info.type == GGMLType::Q6_K && useQ6NK(name, deviceId)));
+    if (!ok)
+      return {};
+    types.push_back(info.type);
+  }
+
+  // Rows of constituent i, permuted (rowPerms[i][newRow] = oldRow).
+  auto permuted = [&](size_t i, const std::vector<uint8_t> &plane,
+                      size_t rowBytes, uint32_t rows) {
+    if (i >= rowPerms.size() || rowPerms[i].empty())
+      return plane;
+    std::vector<uint8_t> outPlane(plane.size());
+    for (uint32_t r = 0; r < rows; ++r)
+      std::memcpy(outPlane.data() + r * rowBytes,
+                  plane.data() + (size_t)rowPerms[i][r] * rowBytes, rowBytes);
+    return outPlane;
+  };
+  auto bytesOf = [](const std::vector<uint16_t> &v) {
+    std::vector<uint8_t> b(v.size() * 2);
+    std::memcpy(b.data(), v.data(), b.size());
+    return b;
+  };
+
+  std::vector<FusedSegment> segs;
+  uint32_t rowOffset = 0;
+  for (size_t i = 0; i < names.size();) {
+    size_t j = i;
+    uint32_t groupRows = 0;
+    while (j < names.size() && types[j] == types[i]) {
+      groupRows += static_cast<uint32_t>(reader.get_tensor_info(names[j]).dimensions[1]);
+      ++j;
+    }
+    if ((rowOffset * sizeof(float)) % 256 != 0)
+      return {};
+    const bool q6 = types[i] == GGMLType::Q6_K;
+    // Concatenated planes: Q4 {values, (sc, m), (d, dmin)};
+    // Q6 {lo, hi, sc, d}.
+    const size_t nPlanes = q6 ? 4 : 3;
+    const size_t planeRowBytes[4] = {K / 2, q6 ? K / 4 : 2 * (K / 32),
+                                     q6 ? K / 16 : 2 * (K / 256) * 2,
+                                     (K / 256) * 2};
+    std::vector<std::vector<uint8_t>> planes(nPlanes);
+    for (size_t c = i; c < j; ++c) {
+      const uint32_t rows = static_cast<uint32_t>(reader.get_tensor_info(names[c]).dimensions[1]);
+      const auto raw = reader.read_tensor_raw(names[c]);
+      std::vector<std::vector<uint8_t>> parts(nPlanes);
+      if (q6) {
+        std::vector<uint16_t> d;
+        if (!requantizeQ6KToNK(raw, rows, K, parts[0], parts[1], parts[2], d))
+          return {};
+        parts[3] = bytesOf(d);
+      } else {
+        std::vector<uint16_t> dm;
+        if (!requantizeQ4KToNK(raw, rows, K, parts[0], parts[1], dm))
+          return {};
+        parts[2] = bytesOf(dm);
+      }
+      for (size_t p = 0; p < nPlanes; ++p) {
+        auto pr = permuted(c, parts[p], planeRowBytes[p], rows);
+        planes[p].insert(planes[p].end(), pr.begin(), pr.end());
+      }
+    }
+    FusedSegment seg;
+    seg.rowOffset = rowOffset;
+    WeightHandle &w = seg.w;
+    w.qCols = K;
+    if (q6) {
+      w.qValues = runtime_->createTensor({groupRows, K / 2}, cut::DataType::Int8,
+                                         planes[0].data(), false, deviceId);
+      w.qHigh = runtime_->createTensor({groupRows, K / 4}, cut::DataType::Int8,
+                                       planes[1].data(), false, deviceId);
+      w.qSub = runtime_->createTensor({groupRows, K / 16}, cut::DataType::Int8,
+                                      planes[2].data(), false, deviceId);
+      w.qScales = runtime_->createTensor({groupRows, K / 256},
+                                         cut::DataType::Float16,
+                                         planes[3].data(), false, deviceId);
+      w.quantType = WeightHandle::QuantType::Q6_NK;
+    } else {
+      w.qValues = runtime_->createTensor({groupRows, K / 2}, cut::DataType::Int8,
+                                         planes[0].data(), false, deviceId);
+      w.qScales = runtime_->createTensor({groupRows, 2 * (K / 32)},
+                                         cut::DataType::Int8,
+                                         planes[1].data(), false, deviceId);
+      w.qSuper = runtime_->createTensor({groupRows, 2 * (K / 256)},
+                                        cut::DataType::Float16,
+                                        planes[2].data(), false, deviceId);
+      w.quantType = WeightHandle::QuantType::Q4_NK;
+    }
+    segs.push_back(std::move(seg));
+    rowOffset += groupRows;
+    i = j;
+  }
+  return segs;
 }
 
 cut::ComputeHandle LlamaModel::computeLogits(const cut::ComputeHandle &hidden,
@@ -2776,14 +2952,15 @@ LlamaModel::prefillHybridMixer(uint32_t layerIdx,
                                const cut::ComputeHandle &normed,
                                const cut::ComputeHandle &hidden,
                                uint32_t N,
-                               const cut::ComputeHandle &posBuf) {
+                               const cut::ComputeHandle &posBuf,
+                               const QuantizedActs *preQ) {
   const auto &layer = layers_[layerIdx];
   const size_t dev = layerDevice_[layerIdx];
   auto &ops = opsAt(dev);
 
   // [N, fusedRows] projection; every op below reads it in place.
-  QuantizedActs normedQ;
-  auto fused = proj(dev, normed, normedQ, layer.wqkv);
+  QuantizedActs normedQ = preQ ? *preQ : QuantizedActs{};
+  auto fused = projFused(dev, normed, normedQ, layer);
   const uint32_t projStride = (layer.fusedRows + 3) & ~3u;
   ops.barrier();
 
@@ -3159,10 +3336,16 @@ int LlamaModel::prefillBatchedChunk(const std::vector<int> &tokens,
     }
 
     // --- QKV projection: RMSNorm → batched matmul ---
-    auto normed = ops.rmsNorm(hidden, layer.attn_norm, config_.norm_eps);
+    QuantizedActs attnQ;
+    const bool attnPreQ = config_.hybrid && !layer.wqkvSegs.empty() &&
+                          normQuantized(dev, hidden, layer.attn_norm, attnQ);
+    auto normed = attnPreQ
+                      ? hidden
+                      : ops.rmsNorm(hidden, layer.attn_norm, config_.norm_eps);
 
     if (config_.hybrid) {
-      hidden = prefillHybridMixer(l, normed, hidden, N, posBufs[dev]);
+      hidden = prefillHybridMixer(l, normed, hidden, N, posBufs[dev],
+                                  attnPreQ ? &attnQ : nullptr);
     } else {
 
       // Use the SAME fused weight as the decode path for numerical equivalence.
@@ -3264,7 +3447,13 @@ int LlamaModel::prefillBatchedChunk(const std::vector<int> &tokens,
     }
 
     // --- FFN ---
-    auto ffnNormed = ops.rmsNorm(hidden, layer.ffn_norm, config_.norm_eps);
+    QuantizedActs ffnQ, gateUpQ;
+    const bool ffnPreQ = layer.w_gate.isNativeOnly() &&
+                         layer.w_up.isNativeOnly() &&
+                         normQuantized(dev, hidden, layer.ffn_norm, ffnQ);
+    auto ffnNormed = ffnPreQ
+                         ? hidden
+                         : ops.rmsNorm(hidden, layer.ffn_norm, config_.norm_eps);
 
     // FFN: 2 separate gate/up matmuls (gate fuses SiLU). Tried fusing the
     // up*gate multiply into the up matmul via matmulBinary, but that
@@ -3273,7 +3462,6 @@ int LlamaModel::prefillBatchedChunk(const std::vector<int> &tokens,
     // memory traffic more than it saves a dispatch.
     // With the int8 GEMM the multiply and the residual add ride in the GEMM
     // epilogues and ffnNormed is quantized once for both projections.
-    QuantizedActs ffnQ, gateUpQ;
     auto gateOut = proj(dev, ffnNormed, ffnQ, layer.w_gate, /*silu*/ 1);
     auto gateUpResult =
         proj(dev, ffnNormed, ffnQ, layer.w_up, /*mul*/ 3, gateOut);
