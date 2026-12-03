@@ -14,6 +14,7 @@ std::optional<std::vector<uint32_t>> compiledBatchedFusedAttention(DataType inpu
 std::optional<std::vector<uint32_t>> compiledBatchedKVCacheWrite(DataType input, DataType output);
 std::optional<std::vector<uint32_t>> compiledFusedRoPEKVWrite(DataType input, DataType output);
 std::optional<std::vector<uint32_t>> compiledBatchedAttentionReadCache(DataType input, DataType output);
+std::optional<std::vector<uint32_t>> compiledBatchedFlashAttention(DataType input, DataType output);
 std::optional<std::vector<uint32_t>> compiledDiTAttention(DataType input, DataType output);
 std::optional<std::vector<uint32_t>> compiledSsmConv(DataType input, DataType output);
 std::optional<std::vector<uint32_t>> compiledGatedDeltaNet(DataType input, DataType output);

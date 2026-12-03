@@ -123,6 +123,18 @@
       }
     },
     {
+      "name": "BatchedFlashAttention",
+      "description": "Tensor-core (mma.sync f16) flash attention for prefill over a Float16 K/V cache; CUDA sm_80+ fast path of BatchedAttentionReadCache (same bindings)",
+      "dtype_slots": {
+        "combos": [
+          {
+            "input": "Float16",
+            "output": "Float16"
+          }
+        ]
+      }
+    },
+    {
       "name": "DiTAttention",
       "description": "Fused non-causal multi-head attention for DiT models (online softmax, all heads in one dispatch, no score matrix)",
       "dtype_slots": {

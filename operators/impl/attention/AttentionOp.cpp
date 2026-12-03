@@ -3,6 +3,7 @@
 #include "TensorStore.h"
 
 #include <cmath>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 
@@ -413,6 +414,13 @@ BatchedAttentionReadCacheOpNode::BatchedAttentionReadCacheOpNode(
 
   outShape_ = {batchSize, nHeads * headDim};
   auto outDtype = store.getTensor(q).getDtype();
+  // CUT_NO_FLASH_PREFILL=1 keeps the scalar kernel, for A/B comparisons.
+  static const bool flashOff = std::getenv("CUT_NO_FLASH_PREFILL") != nullptr;
+  flash_ = !flashOff && store.caps().int8Mma && dtype_ == DataType::Float16 &&
+           outDtype == DataType::Float32 &&
+           (headDim == 64 || headDim == 128 || headDim == 256) &&
+           (nRep_ == 1 || nRep_ == 2 || nRep_ == 4) &&
+           nHeads == nRep_ * nKvHeads && alignedKvDim_ % 8 == 0;
   inputs_ = {q, kCache, vCache, positions, cosTable, sinTable};
   output_ = preallocOutput ? preallocOutput
                            : store.createTensorEmpty(outShape_, outDtype);
@@ -424,7 +432,13 @@ DataType BatchedAttentionReadCacheOpNode::outputDtype() const {
 
 std::optional<std::vector<uint32_t>>
 BatchedAttentionReadCacheOpNode::shader() const {
+  if (flash_)
+    return compiledBatchedFlashAttention(dtype_, dtype_);
   return compiledBatchedAttentionReadCache(dtype_, dtype_);
+}
+
+std::string BatchedAttentionReadCacheOpNode::displayName() const {
+  return flash_ ? "FlashAttentionPrefill" : OpNode::displayName();
 }
 
 size_t BatchedAttentionReadCacheOpNode::shaderKey() const {
@@ -432,6 +446,7 @@ size_t BatchedAttentionReadCacheOpNode::shaderKey() const {
   // Also mix in the cache dtype the shader was compiled for (see
   // AttentionOpNode::shaderKey).
   return OpNode::shaderKey() | (size_t{1} << 34) |
+         (flash_ ? (size_t{1} << 35) : 0) |
          ((static_cast<size_t>(dtype_) & 0xF) << 56);
 }
 
@@ -440,6 +455,10 @@ std::vector<uint32_t> BatchedAttentionReadCacheOpNode::outputShape() const {
 }
 
 ThreadSize BatchedAttentionReadCacheOpNode::dispatchSize() const {
+  if (flash_) {
+    // X = nKvHeads workgroups of 128 threads, Y = token tiles.
+    return {nKvHeads_ * 128, (batchSize_ + flashTokens() - 1) / flashTokens(), 1};
+  }
   // X = nHeads workgroups, Y = batchSize workgroups. Each WG has 256 threads.
   return {nHeads_ * 256, batchSize_, 1};
 }

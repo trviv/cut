@@ -209,6 +209,7 @@ public:
   std::vector<uint32_t> outputShape() const override;
   ThreadSize dispatchSize() const override;
   std::vector<uint8_t> pushConstants() const override;
+  std::string displayName() const override;
 
 private:
   DataType dtype_;
@@ -222,6 +223,11 @@ private:
   uint32_t halfDim_;
   uint32_t qStride_, qOffset_;
   std::vector<uint32_t> outShape_;
+  /// Runs the tensor-core BatchedFlashAttention kernel (CUDA sm_80+, Float16
+  /// cache, supported head geometry) instead of the scalar one.
+  bool flash_ = false;
+  /// Tokens per flash workgroup: 16 per warp, 4 warps shared by nRep heads.
+  uint32_t flashTokens() const { return 16u * (4u / nRep_); }
 };
 
 class BatchedFusedAttentionOpNode : public OpNode {
