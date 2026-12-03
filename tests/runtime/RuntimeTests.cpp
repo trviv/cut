@@ -3682,61 +3682,89 @@ TEST_F(MatrixOpsTest, MatMulQ8I8_MatchesCPU) {
   }
 }
 
-// Row-major affine Q4 ("Q4NK") weights against a CPU reference that quantizes
-// A exactly like Q8QuantizeRows: GEMV (M <= 4) and tensor-core GEMM (M = 70,
-// not a tile multiple), every epilogue.
+namespace {
+uint16_t qgemmToHalf(float f) {
+  uint32_t bits;
+  std::memcpy(&bits, &f, sizeof(bits));
+  const uint32_t sign = bits >> 31;
+  const int32_t exp = static_cast<int32_t>((bits >> 23) & 0xff) - 127 + 15;
+  return static_cast<uint16_t>((sign << 15) | (exp << 10) | ((bits >> 13) & 0x3ff));
+}
+
+// CPU reference of Q8QuantizeRows for one row: per 32-block scale d and q.
+void qgemmQuantizeRow(const float *x, uint32_t K, std::vector<float> &d,
+                      std::vector<int> &q) {
+  d.assign(K / 32, 0.0f);
+  q.assign(K, 0);
+  for (uint32_t b = 0; b < K / 32; ++b) {
+    float amax = 0.0f;
+    for (uint32_t i = 0; i < 32; ++i)
+      amax = std::max(amax, std::abs(x[b * 32 + i]));
+    d[b] = amax / 127.0f;
+    const float inv = d[b] > 0.0f ? 1.0f / d[b] : 0.0f;
+    for (uint32_t i = 0; i < 32; ++i)
+      q[b * 32 + i] = static_cast<int>(std::nearbyint(x[b * 32 + i] * inv));
+  }
+}
+
+float qgemmEpilogue(float r, float d, uint32_t fusion) {
+  if (fusion == 1) return r / (1.0f + std::exp(-r));
+  if (fusion == 2) return r + d;
+  if (fusion == 3) return r * d;
+  return r;
+}
+} // namespace
+
+// Row-major Q4 ("Q4NK", exact Q4_K: 6-bit sc/m per block, fp16 d/dmin per
+// 256) against a CPU reference that quantizes A exactly like Q8QuantizeRows:
+// GEMV (M <= 4) and tensor-core GEMM (M = 70, not a tile multiple), every
+// epilogue; plus the strided write into a column range of a wider buffer.
 TEST_F(MatrixOpsTest, MatMulQ4NK_MatchesCPU) {
   if (!runtime_->store().caps().int8Mma) {
     GTEST_SKIP() << "int8 tensor-core GEMM not available on this device";
   }
-  const uint32_t N = 200, K = 256, nb = K / 32;
+  const uint32_t N = 200, K = 512, nb = K / 32, ns = K / 256;
   std::mt19937 gen(33);
   std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
-  std::uniform_int_distribution<int> qdist(0, 15);
-  auto toHalf = [](float f) {
-    uint32_t bits;
-    std::memcpy(&bits, &f, sizeof(bits));
-    const uint32_t sign = bits >> 31;
-    const int32_t exp = static_cast<int32_t>((bits >> 23) & 0xff) - 127 + 15;
-    return static_cast<uint16_t>((sign << 15) | (exp << 10) | ((bits >> 13) & 0x3ff));
-  };
-  // Weights: q in 0..15, fp16-exact scale and (negative) min per block.
-  std::vector<uint8_t> q(N * K), packed(N * K / 2);
-  std::vector<uint16_t> sm(N * 2 * nb);
-  std::vector<float> scale(N * nb), minv(N * nb);
+  std::uniform_int_distribution<int> qdist(0, 15), sdist(0, 63);
+  std::vector<uint8_t> q(N * K), packed(N * K / 2), scm(N * 2 * nb);
+  std::vector<uint16_t> dm(N * 2 * ns);
+  std::vector<float> dF(N * ns), dminF(N * ns);
   for (auto &v : q) v = static_cast<uint8_t>(qdist(gen));
+  for (auto &v : scm) v = static_cast<uint8_t>(sdist(gen));
   for (uint32_t n = 0; n < N; ++n) {
-    for (uint32_t b = 0; b < nb; ++b) {
-      scale[n * nb + b] = static_cast<float>(1 + (n * 7 + b * 13) % 60) / 512.0f;
-      minv[n * nb + b] = -static_cast<float>(1 + (n * 5 + b * 3) % 50) / 256.0f;
-      sm[n * 2 * nb + 2 * b] = toHalf(scale[n * nb + b]);
-      sm[n * 2 * nb + 2 * b + 1] = toHalf(minv[n * nb + b]);
+    for (uint32_t s = 0; s < ns; ++s) {
+      dF[n * ns + s] = static_cast<float>(1 + (n * 7 + s * 13) % 60) / 4096.0f;
+      dminF[n * ns + s] = static_cast<float>(1 + (n * 5 + s * 3) % 50) / 2048.0f;
+      dm[(n * ns + s) * 2] = qgemmToHalf(dF[n * ns + s]);
+      dm[(n * ns + s) * 2 + 1] = qgemmToHalf(dminF[n * ns + s]);
+    }
+    for (uint32_t b = 0; b < nb; ++b)
       for (uint32_t j = 0; j < 16; ++j)
         packed[n * K / 2 + b * 16 + j] = static_cast<uint8_t>(
             q[n * K + b * 32 + j] | (q[n * K + b * 32 + j + 16] << 4));
-    }
   }
+  auto weight = [&](uint32_t n, uint32_t k) {
+    const uint32_t b = k / 32, s = k / 256;
+    return double(q[n * K + k]) * dF[n * ns + s] * scm[(n * nb + b) * 2] -
+           double(dminF[n * ns + s]) * scm[(n * nb + b) * 2 + 1];
+  };
   auto bufWq = runtime_->createTensor({N, K / 2}, DataType::Int8, packed.data());
-  auto bufWs = runtime_->createTensor({N, 2 * nb}, DataType::Float16, sm.data());
+  auto bufWs = runtime_->createTensor({N, 2 * nb}, DataType::Int8, scm.data());
+  auto bufWd = runtime_->createTensor({N, 2 * ns}, DataType::Float16, dm.data());
 
   for (uint32_t M : {1u, 3u, 70u}) {
     std::vector<float> a(M * K), dd(M * N), ref(M * N);
     for (auto &v : a) v = dist(gen);
     for (auto &v : dd) v = dist(gen);
     for (uint32_t m = 0; m < M; ++m) {
+      std::vector<float> da;
+      std::vector<int> qa;
+      qgemmQuantizeRow(&a[m * K], K, da, qa);
       for (uint32_t n = 0; n < N; ++n) {
         double acc = 0.0;
-        for (uint32_t b = 0; b < nb; ++b) {
-          float amax = 0.0f;
-          for (uint32_t i = 0; i < 32; ++i)
-            amax = std::max(amax, std::abs(a[m * K + b * 32 + i]));
-          const float d = amax / 127.0f, inv = d > 0.0f ? 1.0f / d : 0.0f;
-          for (uint32_t i = 0; i < 32; ++i) {
-            const double qa = std::nearbyint(a[m * K + b * 32 + i] * inv);
-            acc += qa * d * (q[n * K + b * 32 + i] * double(scale[n * nb + b]) +
-                             minv[n * nb + b]);
-          }
-        }
+        for (uint32_t k = 0; k < K; ++k)
+          acc += qa[k] * double(da[k / 32]) * weight(n, k);
         ref[m * N + n] = static_cast<float>(acc);
       }
     }
@@ -3745,18 +3773,153 @@ TEST_F(MatrixOpsTest, MatMulQ4NK_MatchesCPU) {
     auto [qv, qs] = runtime_->ops().quantizeRowsQ8(bufA);
     std::vector<float> got(M * N);
     for (uint32_t fusion = 0; fusion <= 3; ++fusion) {
-      auto out = runtime_->ops().matmulQ4NK(qv, qs, bufWq, bufWs, fusion,
+      auto out = runtime_->ops().matmulQ4NK(qv, qs, bufWq, bufWs, bufWd, fusion,
                                             fusion >= 2 ? bufD : Tensor{});
       runtime_->copyFromTensor(out, got.data(), got.size() * sizeof(float));
       for (uint32_t i = 0; i < M * N; ++i) {
-        float r = ref[i];
-        if (fusion == 1) r = r / (1.0f + std::exp(-r));
-        if (fusion == 2) r = r + dd[i];
-        if (fusion == 3) r = r * dd[i];
+        const float r = qgemmEpilogue(ref[i], dd[i], fusion);
         ASSERT_NEAR(got[i], r, std::abs(r) * 1e-4f + 2e-3f)
             << "M=" << M << " fusion=" << fusion << " m=" << i / N
             << " n=" << i % N;
       }
+    }
+
+    // Strided write: columns [64, 64 + N) of a [M, W] buffer.
+    const uint32_t W = 320, off = 64;
+    std::vector<float> wide(M * W, -7.0f);
+    auto bufWide = runtime_->createTensor({M, W}, DataType::Float32, wide.data());
+    auto view = runtime_->store().createTensorView(
+        bufWide, off * sizeof(float), {(M - 1) * W + N}, DataType::Float32);
+    runtime_->ops().matmulQ4NK(qv, qs, bufWq, bufWs, bufWd, 0, {}, view, W);
+    runtime_->copyFromTensor(bufWide, wide.data(), wide.size() * sizeof(float));
+    for (uint32_t m = 0; m < M; ++m) {
+      for (uint32_t c = 0; c < W; ++c) {
+        const float v = wide[m * W + c];
+        if (c < off || c >= off + N) {
+          ASSERT_EQ(v, -7.0f) << "M=" << M << " clobbered m=" << m << " c=" << c;
+        } else {
+          const float r = ref[m * N + c - off];
+          ASSERT_NEAR(v, r, std::abs(r) * 1e-4f + 2e-3f)
+              << "M=" << M << " strided m=" << m << " n=" << c - off;
+        }
+      }
+    }
+  }
+}
+
+// Row-major Q6 ("Q6NK", exact Q6_K: lo/hi planes, int8 scale per 16, fp16 d
+// per 256) against a CPU reference: GEMV and GEMM, every epilogue.
+TEST_F(MatrixOpsTest, MatMulQ6NK_MatchesCPU) {
+  if (!runtime_->store().caps().int8Mma) {
+    GTEST_SKIP() << "int8 tensor-core GEMM not available on this device";
+  }
+  const uint32_t N = 136, K = 512, nb = K / 32, ns = K / 256;
+  std::mt19937 gen(34);
+  std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
+  std::uniform_int_distribution<int> qdist(0, 63), sdist(-128, 127);
+  std::vector<uint8_t> q(N * K), lo(N * K / 2, 0), hi(N * K / 4, 0);
+  std::vector<int8_t> sc(N * K / 16);
+  std::vector<uint16_t> dH(N * ns);
+  std::vector<float> dF(N * ns);
+  for (auto &v : q) v = static_cast<uint8_t>(qdist(gen));
+  for (auto &v : sc) v = static_cast<int8_t>(sdist(gen));
+  for (uint32_t n = 0; n < N; ++n) {
+    for (uint32_t s = 0; s < ns; ++s) {
+      dF[n * ns + s] = static_cast<float>(1 + (n * 3 + s * 11) % 40) / 8192.0f;
+      dH[n * ns + s] = qgemmToHalf(dF[n * ns + s]);
+    }
+    for (uint32_t b = 0; b < nb; ++b) {
+      const uint8_t *qb = &q[n * K + b * 32];
+      for (uint32_t j = 0; j < 16; ++j)
+        lo[n * K / 2 + b * 16 + j] =
+            static_cast<uint8_t>((qb[j] & 15) | ((qb[j + 16] & 15) << 4));
+      for (uint32_t j = 0; j < 8; ++j) {
+        uint8_t v = 0;
+        for (uint32_t i = 0; i < 4; ++i)
+          v |= static_cast<uint8_t>(((qb[j + 8 * i] >> 4) & 3) << (2 * i));
+        hi[n * K / 4 + b * 8 + j] = v;
+      }
+    }
+  }
+  auto weight = [&](uint32_t n, uint32_t k) {
+    return double(dF[n * ns + k / 256]) * sc[n * K / 16 + k / 16] *
+           (int(q[n * K + k]) - 32);
+  };
+  auto bufLo = runtime_->createTensor({N, K / 2}, DataType::Int8, lo.data());
+  auto bufHi = runtime_->createTensor({N, K / 4}, DataType::Int8, hi.data());
+  auto bufSc = runtime_->createTensor({N, K / 16}, DataType::Int8, sc.data());
+  auto bufD = runtime_->createTensor({N, ns}, DataType::Float16, dH.data());
+
+  for (uint32_t M : {1u, 4u, 70u}) {
+    std::vector<float> a(M * K), dd(M * N), ref(M * N);
+    for (auto &v : a) v = dist(gen);
+    for (auto &v : dd) v = dist(gen);
+    for (uint32_t m = 0; m < M; ++m) {
+      std::vector<float> da;
+      std::vector<int> qa;
+      qgemmQuantizeRow(&a[m * K], K, da, qa);
+      for (uint32_t n = 0; n < N; ++n) {
+        double acc = 0.0;
+        for (uint32_t k = 0; k < K; ++k)
+          acc += qa[k] * double(da[k / 32]) * weight(n, k);
+        ref[m * N + n] = static_cast<float>(acc);
+      }
+    }
+    auto bufA = runtime_->createTensor({M, K}, DataType::Float32, a.data());
+    auto bufDD = runtime_->createTensor({M, N}, DataType::Float32, dd.data());
+    auto [qv, qs] = runtime_->ops().quantizeRowsQ8(bufA);
+    std::vector<float> got(M * N);
+    for (uint32_t fusion = 0; fusion <= 3; ++fusion) {
+      auto out = runtime_->ops().matmulQ6NK(qv, qs, bufLo, bufHi, bufSc, bufD,
+                                            fusion, fusion >= 2 ? bufDD : Tensor{});
+      runtime_->copyFromTensor(out, got.data(), got.size() * sizeof(float));
+      for (uint32_t i = 0; i < M * N; ++i) {
+        const float r = qgemmEpilogue(ref[i], dd[i], fusion);
+        ASSERT_NEAR(got[i], r, std::abs(r) * 1e-4f + 2e-3f)
+            << "M=" << M << " fusion=" << fusion << " m=" << i / N
+            << " n=" << i % N;
+      }
+    }
+  }
+}
+
+// RMSNormQ8 (RMSNorm fused with Q8QuantizeRows) against rmsNorm followed by
+// quantizeRowsQ8: same int8 values (up to a rare +-1 from the reduction order
+// of the norm) and scale planes.
+TEST_F(MatrixOpsTest, RMSNormQ8_MatchesUnfused) {
+  if (!runtime_->store().caps().int8Mma) {
+    GTEST_SKIP() << "int8 kernels not available on this device";
+  }
+  std::mt19937 gen(35);
+  std::uniform_real_distribution<float> dist(-3.0f, 3.0f);
+  for (uint32_t K : {512u, 4096u, 8192u}) {
+    for (uint32_t M : {1u, 37u}) {
+      std::vector<float> x(M * K), w(K);
+      for (auto &v : x) v = dist(gen);
+      for (auto &v : w) v = dist(gen);
+      auto bufX = runtime_->createTensor({M, K}, DataType::Float32, x.data());
+      auto bufW = runtime_->createTensor({K}, DataType::Float32, w.data());
+      auto [fq, fs] = runtime_->ops().rmsNormQ8(bufX, bufW, 1e-6f);
+      auto normed = runtime_->ops().rmsNorm(bufX, bufW, 1e-6f);
+      auto [uq, us] = runtime_->ops().quantizeRowsQ8(normed);
+      std::vector<int8_t> a(M * K), b(M * K);
+      runtime_->copyFromTensor(fq, a.data(), a.size());
+      runtime_->copyFromTensor(uq, b.data(), b.size());
+      size_t off = 0;
+      for (size_t i = 0; i < a.size(); ++i) {
+        ASSERT_LE(std::abs(a[i] - b[i]), 1) << "K=" << K << " M=" << M << " i=" << i;
+        off += a[i] != b[i];
+      }
+      EXPECT_LE(off, a.size() / 1000) << "K=" << K << " M=" << M;
+      const uint32_t stride = (M + 127) / 128 * 128;
+      std::vector<float> sa(2 * (K / 32) * stride), sb(sa.size());
+      runtime_->copyFromTensor(fs, sa.data(), sa.size() * sizeof(float));
+      runtime_->copyFromTensor(us, sb.data(), sb.size() * sizeof(float));
+      for (uint32_t p = 0; p < K / 32; ++p) // plane 0: d
+        for (uint32_t m = 0; m < M; ++m)
+          ASSERT_NEAR(sa[p * stride + m], sb[p * stride + m],
+                      std::abs(sb[p * stride + m]) * 1e-5f)
+              << "K=" << K << " M=" << M << " block=" << p << " m=" << m;
     }
   }
 }

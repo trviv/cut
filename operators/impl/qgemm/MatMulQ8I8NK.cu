@@ -29,6 +29,7 @@ struct PushConstants {
     uint scaleBStride;  // row stride of sB (halves; K/32 aligned to 4)
     uint strideC;       // row stride of C and D (floats)
     uint fusion;
+    uint kSplit;        // K blocks per split (0 = no split; see SplitKReduce)
 };
 
 static __device__ __forceinline__ unsigned int cut_i8_smem(const void* p) {
@@ -104,6 +105,12 @@ extern "C" __global__ void __launch_bounds__(256, 2) cut_main(const unsigned int
     const uint m0 = blockIdx.x * I8_BM;
     const uint n0 = blockIdx.y * I8_BN;
     const uint nb = pc.K >> 5;
+    // Split-K: block z covers K blocks [kb0, kb0 + nloc) and writes raw
+    // partial sums to slice z of C (SplitKReduce sums them and applies the
+    // epilogue); without a split z is 0 and nloc = nb.
+    const uint kb0 = pc.kSplit ? blockIdx.z * pc.kSplit : 0u;
+    const uint nloc = pc.kSplit ? min(pc.kSplit, nb - kb0) : nb;
+    float* __restrict__ outC = dataC + (size_t)blockIdx.z * pc.M * pc.strideC;
     const unsigned char* aBytes = reinterpret_cast<const unsigned char*>(aQ);
     const unsigned char* bBytes = reinterpret_cast<const unsigned char*>(bQ);
 
@@ -147,18 +154,18 @@ extern "C" __global__ void __launch_bounds__(256, 2) cut_main(const unsigned int
     // Prologue: fill the first STAGES-1 slots.
     #pragma unroll
     for (uint s = 0; s < I8_STAGES - 1; ++s) {
-        if (s < nb) issue(s, s);
+        if (s < nloc) issue(s, kb0 + s);
         asm volatile("cp.async.commit_group;\n");
     }
 
-    for (uint kb = 0; kb < nb; ++kb) {
+    for (uint kb = 0; kb < nloc; ++kb) {
         asm volatile("cp.async.wait_group %0;\n" :: "n"(I8_STAGES - 2));
         __syncthreads();
 
         // Refill the slot consumed last iteration (all warps are past it).
         const uint nk = kb + I8_STAGES - 1;
         const uint nst = nk % I8_STAGES;
-        if (nk < nb) issue(nst, nk);
+        if (nk < nloc) issue(nst, kb0 + nk);
         asm volatile("cp.async.commit_group;\n");
 
         const uint st = kb % I8_STAGES;
@@ -223,7 +230,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) cut_main(const unsigned int
                 for (int e = 0; e < 2; ++e) {
                     if (gn + e < pc.N) {
                         float d = (pc.fusion >= 2u) ? dataD[idx + e] : 0.0f;
-                        dataC[idx + e] = cut_i8_epilogue(acc[mi][ni][half_ * 2 + e], d, pc.fusion);
+                        outC[idx + e] = cut_i8_epilogue(acc[mi][ni][half_ * 2 + e], d, pc.fusion);
                     }
                 }
             }

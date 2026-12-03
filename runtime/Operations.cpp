@@ -1227,25 +1227,107 @@ Tensor Operations::matmulQ8I8(const Tensor &aValues,
                               const Tensor &wValues,
                               const Tensor &wScales,
                               uint32_t fusion,
-                              const Tensor &d) {
-  auto node = std::make_unique<MatMulQ8I8OpNode>(*store_, aValues, aScales,
-                                                 wValues, wScales, fusion, d);
-  Tensor out = node->output();
+                              const Tensor &d,
+                              const Tensor &out,
+                              uint32_t strideC) {
+  const auto &aShape = store_->getTensor(aValues).getShape();
+  const uint32_t M = aShape[0], K = aShape[1];
+  const uint32_t N = store_->getTensor(wValues).getShape()[0];
+  if (const uint32_t ks = qgemmSplitK(M, N, K)) {
+    auto node = std::make_unique<MatMulQ8I8OpNode>(
+        *store_, aValues, aScales, wValues, wScales, 0, Tensor{}, Tensor{}, 0, ks);
+    Tensor partial = node->output();
+    dispatch(std::move(node));
+    return splitKReduce(partial, (K / 32 + ks - 1) / ks, M, N, fusion, d, out,
+                        strideC);
+  }
+  auto node = std::make_unique<MatMulQ8I8OpNode>(
+      *store_, aValues, aScales, wValues, wScales, fusion, d, out, strideC);
+  Tensor result = node->output();
   dispatch(std::move(node));
-  return out;
+  return result;
+}
+
+Tensor Operations::splitKReduce(const Tensor &partial, uint32_t slices,
+                                uint32_t M, uint32_t N, uint32_t fusion,
+                                const Tensor &d, const Tensor &out,
+                                uint32_t strideC) {
+  auto node = std::make_unique<SplitKReduceOpNode>(*store_, partial, slices, M,
+                                                   N, fusion, d, out, strideC);
+  Tensor result = node->output();
+  dispatch(std::move(node));
+  return result;
 }
 
 Tensor Operations::matmulQ4NK(const Tensor &aValues,
                               const Tensor &aScales,
                               const Tensor &wValues,
                               const Tensor &wScales,
+                              const Tensor &wSuper,
                               uint32_t fusion,
-                              const Tensor &d) {
+                              const Tensor &d,
+                              const Tensor &out,
+                              uint32_t strideC) {
+  const auto &aShape = store_->getTensor(aValues).getShape();
+  const uint32_t M = aShape[0], K = aShape[1];
+  const uint32_t N = store_->getTensor(wValues).getShape()[0];
+  if (M > MatMulQ4NKOpNode::kGemvMaxRows) {
+    if (const uint32_t ks = qgemmSplitK(M, N, K)) {
+      auto node = std::make_unique<MatMulQ4NKOpNode>(
+          *store_, aValues, aScales, wValues, wScales, wSuper, 0, Tensor{},
+          Tensor{}, 0, ks);
+      Tensor partial = node->output();
+      dispatch(std::move(node));
+      return splitKReduce(partial, (K / 32 + ks - 1) / ks, M, N, fusion, d,
+                          out, strideC);
+    }
+  }
   auto node = std::make_unique<MatMulQ4NKOpNode>(*store_, aValues, aScales,
-                                                 wValues, wScales, fusion, d);
-  Tensor out = node->output();
+                                                 wValues, wScales, wSuper,
+                                                 fusion, d, out, strideC);
+  Tensor result = node->output();
+  dispatch(std::move(node));
+  return result;
+}
+
+std::pair<Tensor, Tensor> Operations::rmsNormQ8(const Tensor &x,
+                                                const Tensor &weight,
+                                                float eps) {
+  auto node = std::make_unique<RMSNormQ8OpNode>(*store_, x, weight, eps);
+  std::pair<Tensor, Tensor> out{node->output(), node->scales()};
   dispatch(std::move(node));
   return out;
+}
+
+Tensor Operations::matmulQ6NK(const Tensor &aValues,
+                              const Tensor &aScales,
+                              const Tensor &lo,
+                              const Tensor &hi,
+                              const Tensor &sc,
+                              const Tensor &d,
+                              uint32_t fusion,
+                              const Tensor &dTensor,
+                              const Tensor &out,
+                              uint32_t strideC) {
+  const auto &aShape = store_->getTensor(aValues).getShape();
+  const uint32_t M = aShape[0], K = aShape[1];
+  const uint32_t N = store_->getTensor(lo).getShape()[0];
+  if (M > MatMulQ6NKOpNode::kGemvMaxRows) {
+    if (const uint32_t ks = qgemmSplitK(M, N, K)) {
+      auto node = std::make_unique<MatMulQ6NKOpNode>(
+          *store_, aValues, aScales, lo, hi, sc, d, 0, Tensor{}, Tensor{}, 0, ks);
+      Tensor partial = node->output();
+      dispatch(std::move(node));
+      return splitKReduce(partial, (K / 32 + ks - 1) / ks, M, N, fusion,
+                          dTensor, out, strideC);
+    }
+  }
+  auto node = std::make_unique<MatMulQ6NKOpNode>(*store_, aValues, aScales, lo,
+                                                 hi, sc, d, fusion, dTensor,
+                                                 out, strideC);
+  Tensor result = node->output();
+  dispatch(std::move(node));
+  return result;
 }
 
 Tensor Operations::attentionSplitK(const Tensor &q,

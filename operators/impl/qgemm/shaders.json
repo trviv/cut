@@ -49,6 +49,54 @@
           }
         ]
       }
+    },
+    {
+      "name": "GemvQ6NK",
+      "description": "Decode GEMV over row-major Q6 (Q6NK, exact GGUF Q6_K re-encode) weights with int8 activations (__dp4a), fused silu/add/mul epilogue",
+      "dtype_slots": {
+        "combos": [
+          {
+            "input": "Float32",
+            "output": "Float32"
+          }
+        ]
+      }
+    },
+    {
+      "name": "MatMulQ6I8NK",
+      "description": "int8 tensor-core GEMM (mma.sync m16n8k16 per 16-weight half) over quantized activations and row-major Q6 (Q6NK) weights, fused silu/add/mul epilogue",
+      "dtype_slots": {
+        "combos": [
+          {
+            "input": "Float32",
+            "output": "Float32"
+          }
+        ]
+      }
+    },
+    {
+      "name": "RMSNormQ8",
+      "description": "RMSNorm fused with int8 Q8_0-style activation quantization (outputs as Q8QuantizeRows) for rows consumed only by the int8 GEMV/GEMM kernels",
+      "dtype_slots": {
+        "combos": [
+          {
+            "input": "Float32",
+            "output": "Float32"
+          }
+        ]
+      }
+    },
+    {
+      "name": "SplitKReduce",
+      "description": "Sums the partial slices of a split-K int8 GEMM and applies its fused silu/add/mul epilogue",
+      "dtype_slots": {
+        "combos": [
+          {
+            "input": "Float32",
+            "output": "Float32"
+          }
+        ]
+      }
     }
   ]
 }

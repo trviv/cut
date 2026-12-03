@@ -411,17 +411,51 @@ public:
                     const Tensor &wValues,
                     const Tensor &wScales,
                     uint32_t fusion = 0,
-                    const Tensor &d = {});
+                    const Tensor &d = {},
+                    const Tensor &out = {},
+                    uint32_t strideC = 0);
 
-  /// C[M, N] = A * W^T over quantized activations and row-major affine Q4
-  /// ("Q4NK") weights: values Int8 [N, K/2], (scale, min) Float16 pairs
-  /// [N, 2 * K/32]. Same fusion modes as matmulQ8I8.
+  /// C[M, N] = A * W^T over quantized activations and row-major Q4 ("Q4NK")
+  /// weights: values Int8 [N, K/2], (sc, m) bytes Int8 [N, 2 * K/32],
+  /// (d, dmin) Float16 [N, 2 * K/256]. Same fusion modes as matmulQ8I8.
   Tensor matmulQ4NK(const Tensor &aValues,
                     const Tensor &aScales,
                     const Tensor &wValues,
                     const Tensor &wScales,
+                    const Tensor &wSuper,
                     uint32_t fusion = 0,
-                    const Tensor &d = {});
+                    const Tensor &d = {},
+                    const Tensor &out = {},
+                    uint32_t strideC = 0);
+
+  /// C[M, N] = A * W^T over quantized activations and row-major Q6 ("Q6NK")
+  /// weights (planes lo, hi, sc, d; see MatMulQ6NKOpNode). Same fusion modes
+  /// as matmulQ8I8. All three quantized matmuls write into `out` with row
+  /// stride `strideC` floats when given (see QGemmOp.h).
+  /// Second pass of a split-K int8 GEMM (see SplitKReduceOpNode): sums the
+  /// partial slices and applies the epilogue into out (or a new [M, N]).
+  /// matmulQ8I8 / matmulQ4NK / matmulQ6NK split under-filled GEMMs and call
+  /// this themselves.
+  Tensor splitKReduce(const Tensor &partial, uint32_t slices, uint32_t M,
+                      uint32_t N, uint32_t fusion, const Tensor &d,
+                      const Tensor &out, uint32_t strideC);
+
+  /// RMSNorm of x [K] / [M, K] by weight, quantized straight to int8 blocks
+  /// (values, scales) as quantizeRowsQ8 would produce from rmsNorm's output.
+  /// See RMSNormQ8OpNode::supported() for the row lengths it takes.
+  std::pair<Tensor, Tensor> rmsNormQ8(const Tensor &x, const Tensor &weight,
+                                      float eps);
+
+  Tensor matmulQ6NK(const Tensor &aValues,
+                    const Tensor &aScales,
+                    const Tensor &lo,
+                    const Tensor &hi,
+                    const Tensor &sc,
+                    const Tensor &d,
+                    uint32_t fusion = 0,
+                    const Tensor &dTensor = {},
+                    const Tensor &out = {},
+                    uint32_t strideC = 0);
 
   /// Single-token attention like attention(), split-K over the cache
   /// ("flash-decoding": parallel chunk partials + a merge pass). Dispatches

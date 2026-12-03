@@ -17,6 +17,7 @@ struct PushConstants {
     uint scaleBStride;
     uint strideC;
     uint fusion;
+    uint kSplit;
 };
 [[vk::push_constant]] PushConstants pc;
 
@@ -41,12 +42,16 @@ void main(uint3 GTid : SV_GroupThreadID, uint3 Gid : SV_GroupID) {
     uint m0 = Gid.x * 128u;  // M tiles vary fastest (matches the CUDA kernel)
     uint n0 = Gid.y * 128u;
     uint nb = pc.K >> 5;
+    // Split-K (kSplit != 0): workgroup z covers K blocks [kbBeg, kbEnd) and
+    // stores raw partials to slice z of C (see SplitKReduce).
+    uint kbBeg = pc.kSplit != 0u ? Gid.z * pc.kSplit : 0u;
+    uint kbEnd = pc.kSplit != 0u ? min(nb, kbBeg + pc.kSplit) : nb;
     for (uint o = GTid.x; o < 128u * 128u; o += 256u) {
         uint m = m0 + o / 128u;
         uint n = n0 + o % 128u;
         if (m >= pc.M || n >= pc.N) continue;
         float acc = 0.0;
-        for (uint kb = 0; kb < nb; ++kb) {
+        for (uint kb = kbBeg; kb < kbEnd; ++kb) {
             int isum = 0;
             uint aw = (m * pc.K + kb * 32u) / 4u;
             uint bw = (n * pc.K + kb * 32u) / 4u;
@@ -66,6 +71,6 @@ void main(uint3 GTid : SV_GroupThreadID, uint3 Gid : SV_GroupID) {
         if (pc.fusion == 1u) c = acc / (1.0 + exp(-acc));
         else if (pc.fusion == 2u) c = acc + d;
         else if (pc.fusion == 3u) c = acc * d;
-        dataC[idx] = c;
+        dataC[Gid.z * pc.M * pc.strideC + idx] = c;
     }
 }

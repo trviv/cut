@@ -66,16 +66,29 @@ struct WeightHandle {
   cut::ComputeHandle qScales;
   uint32_t qCols = 0;         // original K dimension (0 = not quantized)
 
-  // Q4_NK: row-major affine Q4 for the native int8 kernels (CUDA sm_80+):
-  // qValues Int8 [N, K/2] (per 32-block byte j = q[j] | q[j+16] << 4),
-  // qScales Float16 [N, 2*K/32] (scale, min) pairs. Only proj() reads it.
-  enum class QuantType { None, Q8_0, Q4_0, Q4_NK };
+  // Q4_NK: row-major exact re-encode of Q4_K for the native int8 kernels
+  // (CUDA sm_80+): qValues Int8 [N, K/2] (per 32-block byte j = q[j] |
+  // q[j+16] << 4), qScales Int8 [N, 2*K/32] 6-bit (sc, m) per block, qSuper
+  // Float16 [N, 2*K/256] (d, dmin) per 256; w = q*d*sc - dmin*m. Only proj()
+  // reads it.
+  //
+  // Q6_NK: row-major exact re-encode of Q6_K for the same kernels: qValues
+  // Int8 [N, K/2] low nibbles (Q4_NK byte layout), qHigh Int8 [N, K/4] 2-bit
+  // high parts, qSub Int8 [N, K/16] scale per 16 weights, qScales Float16
+  // [N, K/256] super-block scale d. Only proj() reads it.
+  enum class QuantType { None, Q8_0, Q4_0, Q4_NK, Q6_NK };
   QuantType quantType = QuantType::None;
+  cut::ComputeHandle qHigh; // Q6_NK only
+  cut::ComputeHandle qSub;  // Q6_NK only
+  cut::ComputeHandle qSuper; // Q4_NK only
 
   bool isQuantized() const { return quantType != QuantType::None; }
   bool isQ8() const { return quantType == QuantType::Q8_0; }
   bool isQ4() const { return quantType == QuantType::Q4_0; }
   bool isQ4NK() const { return quantType == QuantType::Q4_NK; }
+  bool isQ6NK() const { return quantType == QuantType::Q6_NK; }
+  /// Formats only proj() can run (not the generic matmul / graph templates).
+  bool isNativeOnly() const { return isQ4NK() || isQ6NK(); }
   /// True when this handle holds a usable weight (plain or quantized).
   bool isPresent() const {
     return static_cast<bool>(handle) || static_cast<bool>(qValues);
@@ -455,9 +468,20 @@ private:
   cut::ComputeHandle runLayer(uint32_t layerIdx,
                               const cut::ComputeHandle &hidden);
 
-  /// Whether Q4_K weights of a layer are uploaded as Q4_NK (hybrid models on
-  /// devices with int8 tensor cores; CUT_NO_Q4NK=1 disables).
+  /// Whether Q4_K / Q6_K weights of a layer are uploaded as Q4_NK / Q6_NK
+  /// (hybrid models on devices with int8 tensor cores; CUT_NO_Q4NK=1 disables
+  /// both, CUT_NO_Q6NK=1 only Q6_NK).
   bool useQ4NK(const std::string &name, size_t deviceId) const;
+  bool useQ6NK(const std::string &name, size_t deviceId) const;
+
+  /// Upload a Q6_K tensor [N, K] re-encoded as Q6_NK. Returns an empty
+  /// handle when the shape cannot be re-encoded (K % 256 != 0).
+  WeightHandle uploadQ6NK(const std::vector<uint8_t> &raw, uint32_t N,
+                          uint32_t K, size_t deviceId);
+
+  /// Final norm + LM head for a [dim] hidden state on device dev: the logits
+  /// graph template, or proj() when the head is in a native-only format.
+  cut::ComputeHandle computeLogits(const cut::ComputeHandle &hidden, size_t dev);
   /// Layers whose output projection / FFN hold Q4_NK weights: they run those
   /// parts through proj() instead of the attnOutputResidual / ffnResidual
   /// graph templates (which are not built for them).
@@ -478,12 +502,16 @@ private:
   /// int8 kernels for Q4_NK weights, and for row-major Q8_0 weights at M >= 16
   /// on devices with int8 tensor cores; otherwise the generic matmul.
   /// fusion: 0 none, 1 silu(y), 2 y + d, 3 y * d.
+  /// out / strideC: write C into out with rows strideC floats apart
+  /// (native int8 kernels only; see QGemmOp.h).
   cut::ComputeHandle proj(size_t deviceId,
                           const cut::ComputeHandle &x,
                           QuantizedActs &xq,
                           const WeightHandle &w,
                           uint32_t fusion = 0,
-                          const cut::ComputeHandle &d = {});
+                          const cut::ComputeHandle &d = {},
+                          const cut::ComputeHandle &out = {},
+                          uint32_t strideC = 0);
 
   /// prefillBatched mixer for one hybrid layer over N tokens: returns the
   /// hidden state after the mixer + residual (FFN not included).

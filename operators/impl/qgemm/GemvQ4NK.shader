@@ -1,10 +1,10 @@
 #include "ComputeOpsShared.h"
 
-// Decode GEMV over row-major affine Q4 weights ("Q4NK") with int8 activations:
+// Decode GEMV over row-major Q4 weights ("Q4NK", exact GGUF Q4_K) with int8 activations:
 //   C[m][n] = sum_kb  dA*s * sum_k qA[k] * q[k]  +  m' * dA*sum_k qA[k]
 // per 32-weight block w = q * s + m' (q in 0..15); 16 bytes hold a block with
 // byte j = q[j] | q[j + 16] << 4; dA and dA*sum(qA) are planes 0 / 1 of aS.
-// One 32-lane row of threads per output row n, 4 rows per workgroup.
+// One 32-lane row of threads per 4 output rows, 16 rows per workgroup.
 // Epilogue (pc.fusion): 0 = C, 1 = silu(C), 2 = C + D, 3 = C * D.
 // The native CUDA kernel (GemvQ4NK.cu, __dp4a) is what runs; this version
 // keys it and is kept functionally equivalent.
@@ -17,6 +17,7 @@ struct PushConstants {
     uint scaleBStride;
     uint strideC;
     uint fusion;
+    uint dmStride;
 };
 [[vk::push_constant]] PushConstants pc;
 
@@ -24,8 +25,19 @@ struct PushConstants {
 [[vk::binding(1, 0)]] StructuredBuffer<float> aS;
 [[vk::binding(2, 0)]] StructuredBuffer<uint> bQ;
 [[vk::binding(3, 0)]] StructuredBuffer<uint> bS;
-[[vk::binding(4, 0)]] StructuredBuffer<float> dataD;
-[[vk::binding(5, 0)]] RWStructuredBuffer<float> dataC;
+[[vk::binding(4, 0)]] StructuredBuffer<uint> bDM;
+[[vk::binding(5, 0)]] StructuredBuffer<float> dataD;
+[[vk::binding(6, 0)]] RWStructuredBuffer<float> dataC;
+
+// Block kb of row n: s = d * sc, m' = -dmin * m (6-bit sc, m bytes in bS,
+// the super block's fp16 (d, dmin) pair in bDM).
+float2 blockScaleMin(uint n, uint kb) {
+    uint p = n * pc.scaleBStride + kb;           // (sc, m) byte pair index
+    uint scm = (bS[p >> 1] >> (16u * (p & 1u))) & 0xFFFFu;
+    uint dm = bDM[n * pc.dmStride + (kb >> 3)];
+    return float2(f16tof32(dm & 0xFFFFu) * float(scm & 0xFFu),
+                  -f16tof32(dm >> 16) * float(scm >> 8));
+}
 
 groupshared float partial[4][32];
 
@@ -36,9 +48,12 @@ int sbyte(uint w, uint i) {
 [numthreads(32, 4, 1)]
 void main(uint3 GTid : SV_GroupThreadID, uint3 Gid : SV_GroupID) {
     uint lane = GTid.x;
-    uint n = Gid.x * 4u + GTid.y;
     uint m = Gid.y;
     uint nb = pc.K >> 5;
+    // Each row of threads (warp) computes 4 consecutive output rows, matching
+    // the native kernel's dispatch geometry (16 rows per workgroup).
+    for (uint r = 0; r < 4u; ++r) {
+    uint n = (Gid.x * 4u + GTid.y) * 4u + r;
     float acc = 0.0;
     if (n < pc.N && m < pc.M) {
         for (uint kb = lane; kb < nb; kb += 32u) {
@@ -53,9 +68,9 @@ void main(uint3 GTid : SV_GroupThreadID, uint3 Gid : SV_GroupID) {
                     isum += qlo * sbyte(lo, i) + qhi * sbyte(hi, i);
                 }
             }
-            uint sm = bS[n * pc.scaleBStride + kb];
-            float s = f16tof32(sm & 0xFFFFu);
-            float mp = f16tof32(sm >> 16);
+            float2 smp = blockScaleMin(n, kb);
+            float s = smp.x;
+            float mp = smp.y;
             float dA = aS[kb * pc.scaleAStride + m];
             float dsA = aS[(nb + kb) * pc.scaleAStride + m];
             acc += dA * s * float(isum) + mp * dsA;
@@ -73,5 +88,7 @@ void main(uint3 GTid : SV_GroupThreadID, uint3 Gid : SV_GroupID) {
         else if (pc.fusion == 2u) c = total + d;
         else if (pc.fusion == 3u) c = total * d;
         dataC[idx] = c;
+    }
+    GroupMemoryBarrierWithGroupSync();
     }
 }

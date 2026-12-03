@@ -86,7 +86,9 @@ static size_t weightBytes(cut::Runtime &rt, const WeightHandle &w,
                           size_t deviceId) {
   return handleBytes(rt, w.handle, deviceId) +
          handleBytes(rt, w.qValues, deviceId) +
-         handleBytes(rt, w.qScales, deviceId);
+         handleBytes(rt, w.qScales, deviceId) +
+         handleBytes(rt, w.qHigh, deviceId) + handleBytes(rt, w.qSub, deviceId) +
+         handleBytes(rt, w.qSuper, deviceId);
 }
 
 // ============================================================================
@@ -408,6 +410,9 @@ void LlamaModel::demoteWeight(WeightHandle &wh, size_t deviceId) {
   wh.handle = demoteToHost(wh.handle, deviceId);
   wh.qValues = demoteToHost(wh.qValues, deviceId);
   wh.qScales = demoteToHost(wh.qScales, deviceId);
+  wh.qHigh = demoteToHost(wh.qHigh, deviceId);
+  wh.qSub = demoteToHost(wh.qSub, deviceId);
+  wh.qSuper = demoteToHost(wh.qSuper, deviceId);
 }
 
 void LlamaModel::demoteLayerWeights(LlamaLayer &layer, size_t deviceId) {
@@ -621,13 +626,15 @@ static bool requantizeQ4KToAffine(const std::vector<uint8_t> &raw,
 }
 
 // Re-encode a Q4_K tensor [N, K] into the row-major affine Q4 layout of
-// WeightHandle::QuantType::Q4_NK, exactly (no requantization): per 32-weight
-// sub-block, scale = d*sc and min = -dmin*m, so w = q * scale + min with the
-// original 4-bit q. values [N, K/2]: 16 bytes per block, byte j holding q[j]
-// (low nibble) and q[j + 16] (high). scaleMin [N, 2*K/32]: (scale, min).
+// WeightHandle::QuantType::Q4_NK, exactly (no requantization). values
+// [N, K/2]: 16 bytes per 32-weight block, byte j holding q[j] (low nibble)
+// and q[j + 16] (high). scaleMin [N, 2*K/32]: the block's 6-bit (sc, m) as
+// bytes. superDm [N, 2*K/256]: the fp16 (d, dmin) of each 256-weight super
+// block. w = q * (d * sc) - dmin * m — Q4_K's own 4.625 bits per weight.
 static bool requantizeQ4KToNK(const std::vector<uint8_t> &raw, uint32_t N,
                               uint32_t K, std::vector<uint8_t> &values,
-                              std::vector<uint16_t> &scaleMin) {
+                              std::vector<uint8_t> &scaleMin,
+                              std::vector<uint16_t> &superDm) {
   if (K % 256 != 0)
     return false;
   const uint32_t blocksK = K / 32;
@@ -636,13 +643,11 @@ static bool requantizeQ4KToNK(const std::vector<uint8_t> &raw, uint32_t N,
     return false;
   values.assign(static_cast<size_t>(N) * (K / 2), 0);
   scaleMin.assign(static_cast<size_t>(N) * 2 * blocksK, 0);
+  superDm.assign(static_cast<size_t>(N) * 2 * superPerRow, 0);
   for (uint32_t n = 0; n < N; ++n) {
     for (uint32_t s = 0; s < superPerRow; ++s) {
       const uint8_t *block = raw.data() + ((size_t)n * superPerRow + s) * 144;
-      uint16_t d, dmin;
-      std::memcpy(&d, block, 2);
-      std::memcpy(&dmin, block + 2, 2);
-      const float fd = f16ToF32(d), fdmin = f16ToF32(dmin);
+      std::memcpy(&superDm[((size_t)n * superPerRow + s) * 2], block, 4);
       const uint8_t *scales = block + 4;
       const uint8_t *qs = block + 16;
       for (int g = 0; g < 4; ++g) {
@@ -650,14 +655,68 @@ static bool requantizeQ4KToNK(const std::vector<uint8_t> &raw, uint32_t N,
           uint8_t sc, mm;
           getScaleMinK4(2 * g + h, scales, sc, mm);
           const uint32_t b = (s * 256 + g * 64 + h * 32) / 32;
-          scaleMin[((size_t)n * blocksK + b) * 2] = f32ToF16(fd * sc);
-          scaleMin[((size_t)n * blocksK + b) * 2 + 1] = f32ToF16(-fdmin * mm);
+          scaleMin[((size_t)n * blocksK + b) * 2] = sc;
+          scaleMin[((size_t)n * blocksK + b) * 2 + 1] = mm;
           uint8_t *dst = values.data() + (size_t)n * (K / 2) + (size_t)b * 16;
           for (uint32_t l = 0; l < 32; ++l) {
             const uint8_t byte = qs[g * 32 + l];
             const uint8_t q = (h == 0) ? (byte & 0xF) : (byte >> 4);
             dst[l & 15] |= static_cast<uint8_t>(q << (l < 16 ? 0 : 4));
           }
+        }
+      }
+    }
+  }
+  return true;
+}
+
+// Re-encode a Q6_K tensor [N, K] into the row-major layout of
+// WeightHandle::QuantType::Q6_NK, exactly: per 32-weight block, lo (16 bytes,
+// byte j = q[j] & 15 | (q[j + 16] & 15) << 4) and hi (8 bytes, byte j =
+// sum_i (q[j + 8i] >> 4) << 2i); the int8 scale of each 16 weights and the
+// fp16 d of each 256 are copied as they are. w = d * sc * (q - 32).
+static bool requantizeQ6KToNK(const std::vector<uint8_t> &raw, uint32_t N,
+                              uint32_t K, std::vector<uint8_t> &lo,
+                              std::vector<uint8_t> &hi, std::vector<uint8_t> &sc,
+                              std::vector<uint16_t> &d) {
+  constexpr size_t kBlockBytes = 210; // ql[128] qh[64] scales[16] d(f16)
+  if (K % 256 != 0)
+    return false;
+  const size_t superPerRow = K / 256;
+  if (raw.size() < static_cast<size_t>(N) * superPerRow * kBlockBytes)
+    return false;
+  lo.assign(static_cast<size_t>(N) * (K / 2), 0);
+  hi.assign(static_cast<size_t>(N) * (K / 4), 0);
+  sc.assign(static_cast<size_t>(N) * (K / 16), 0);
+  d.assign(static_cast<size_t>(N) * superPerRow, 0);
+  uint8_t q[256];
+  for (uint32_t n = 0; n < N; ++n) {
+    for (size_t s = 0; s < superPerRow; ++s) {
+      const uint8_t *blk = raw.data() + ((size_t)n * superPerRow + s) * kBlockBytes;
+      const uint8_t *ql = blk, *qh = blk + 128, *scales = blk + 192;
+      for (int half = 0; half < 2; ++half) {
+        for (int l = 0; l < 32; ++l) {
+          const uint8_t h = qh[32 * half + l];
+          q[128 * half + l] = (ql[64 * half + l] & 0xF) | ((h & 3) << 4);
+          q[128 * half + l + 32] = (ql[64 * half + l + 32] & 0xF) | (((h >> 2) & 3) << 4);
+          q[128 * half + l + 64] = (ql[64 * half + l] >> 4) | (((h >> 4) & 3) << 4);
+          q[128 * half + l + 96] = (ql[64 * half + l + 32] >> 4) | (((h >> 6) & 3) << 4);
+        }
+      }
+      std::memcpy(&d[(size_t)n * superPerRow + s], blk + 208, 2);
+      std::memcpy(&sc[(size_t)n * (K / 16) + s * 16], scales, 16);
+      for (int b = 0; b < 8; ++b) {
+        const size_t kb = s * 8 + b;
+        uint8_t *dlo = lo.data() + (size_t)n * (K / 2) + kb * 16;
+        uint8_t *dhi = hi.data() + (size_t)n * (K / 4) + kb * 8;
+        const uint8_t *qb = q + 32 * b;
+        for (int j = 0; j < 16; ++j)
+          dlo[j] = (qb[j] & 0xF) | ((qb[j + 16] & 0xF) << 4);
+        for (int j = 0; j < 8; ++j) {
+          uint8_t v = 0;
+          for (int i = 0; i < 4; ++i)
+            v |= ((qb[j + 8 * i] >> 4) & 3) << (2 * i);
+          dhi[j] = v;
         }
       }
     }
@@ -1082,17 +1141,28 @@ WeightHandle LlamaModel::uploadWeightMaybeQuantized(const GGUFReader &reader,
     return wh;
   }
 
+  if (info.type == GGMLType::Q6_K && !requantDisabled() &&
+      useQ6NK(name, deviceId)) {
+    WeightHandle q6 = uploadQ6NK(reader.read_tensor_raw(name), rows, cols,
+                                 deviceId);
+    if (q6.isQ6NK())
+      return q6;
+  }
+
   if (info.type == GGMLType::Q4_K && !requantDisabled() &&
       useQ4NK(name, deviceId)) {
-    std::vector<uint8_t> values;
-    std::vector<uint16_t> scaleMin;
+    std::vector<uint8_t> values, scaleMin;
+    std::vector<uint16_t> superDm;
     if (requantizeQ4KToNK(reader.read_tensor_raw(name), rows, cols, values,
-                          scaleMin)) {
+                          scaleMin, superDm)) {
       wh.qValues = runtime_->createTensor({rows, cols / 2}, cut::DataType::Int8,
                                           values.data(), false, deviceId);
       wh.qScales =
-          runtime_->createTensor({rows, 2 * (cols / 32)}, cut::DataType::Float16,
+          runtime_->createTensor({rows, 2 * (cols / 32)}, cut::DataType::Int8,
                                  scaleMin.data(), false, deviceId);
+      wh.qSuper =
+          runtime_->createTensor({rows, 2 * (cols / 256)}, cut::DataType::Float16,
+                                 superDm.data(), false, deviceId);
       wh.qCols = cols;
       wh.quantType = WeightHandle::QuantType::Q4_NK;
       return wh;
@@ -1998,8 +2068,10 @@ void LlamaModel::load(const std::string &gguf_path,
                           lg.ffnResidual.graph.get(), &lg.ffnResidual.stats});
       }
     }
-    graphs.push_back({"Logits", &logitsGraph_.preOptGraph,
-                      logitsGraph_.graph.get(), &logitsGraph_.stats});
+    if (logitsGraph_.graph) {
+      graphs.push_back({"Logits", &logitsGraph_.preOptGraph,
+                        logitsGraph_.graph.get(), &logitsGraph_.stats});
+    }
     generateModelReport(reader, config_, reportPath, graphs);
   }
 
@@ -2344,8 +2416,8 @@ void LlamaModel::buildGraphTemplates() {
     layerDirect_.assign(config_.n_layers, 0);
     for (uint32_t i = 0; i < config_.n_layers; ++i) {
       const auto &L = layers_[i];
-      layerDirect_[i] = L.wo.isQ4NK() || L.w_gate.isQ4NK() ||
-                        L.w_up.isQ4NK() || L.w_down.isQ4NK();
+      layerDirect_[i] = L.wo.isNativeOnly() || L.w_gate.isNativeOnly() ||
+                        L.w_up.isNativeOnly() || L.w_down.isNativeOnly();
     }
 
     if (!layerDirect_[0]) {
@@ -2383,7 +2455,10 @@ void LlamaModel::buildGraphTemplates() {
   }
 
   // Build logits graph
-  logitsGraph_ = buildLogitsGraph();
+  // A native-only head (Q6_NK) is read by computeLogits() through proj();
+  // the graph's generic matmul cannot run it.
+  if (!output_weight_.isNativeOnly())
+    logitsGraph_ = buildLogitsGraph();
   for (const auto &stat : logitsGraph_.stats) {
     totalOptimizations[stat.name] += stat.runCount;
   }
@@ -2598,12 +2673,56 @@ bool LlamaModel::useQ4NK(const std::string &name, size_t deviceId) const {
          runtime_->store(deviceId).caps().int8Mma;
 }
 
+bool LlamaModel::useQ6NK(const std::string &name, size_t deviceId) const {
+  static const bool off = std::getenv("CUT_NO_Q6NK") != nullptr;
+  if (off)
+    return false;
+  // The LM head qualifies too: computeLogits() routes it through proj().
+  if (name == "output.weight") {
+    static const bool offQ4 = std::getenv("CUT_NO_Q4NK") != nullptr;
+    return !offQ4 && config_.hybrid && runtime_->store(deviceId).caps().int8Mma;
+  }
+  return useQ4NK(name, deviceId);
+}
+
+WeightHandle LlamaModel::uploadQ6NK(const std::vector<uint8_t> &raw,
+                                    uint32_t N, uint32_t K, size_t deviceId) {
+  WeightHandle wh;
+  std::vector<uint8_t> lo, hi, sc;
+  std::vector<uint16_t> d;
+  if (!requantizeQ6KToNK(raw, N, K, lo, hi, sc, d))
+    return wh;
+  wh.qValues = runtime_->createTensor({N, K / 2}, cut::DataType::Int8,
+                                      lo.data(), false, deviceId);
+  wh.qHigh = runtime_->createTensor({N, K / 4}, cut::DataType::Int8, hi.data(),
+                                    false, deviceId);
+  wh.qSub = runtime_->createTensor({N, K / 16}, cut::DataType::Int8, sc.data(),
+                                   false, deviceId);
+  wh.qScales = runtime_->createTensor({N, K / 256}, cut::DataType::Float16,
+                                      d.data(), false, deviceId);
+  wh.qCols = K;
+  wh.quantType = WeightHandle::QuantType::Q6_NK;
+  return wh;
+}
+
+cut::ComputeHandle LlamaModel::computeLogits(const cut::ComputeHandle &hidden,
+                                             size_t dev) {
+  if (!output_weight_.isNativeOnly())
+    return executeGraph(logitsGraph_, {hidden}, dev)[0];
+  auto &ops = opsAt(dev);
+  auto normed = ops.rmsNorm(hidden, output_norm_, config_.norm_eps);
+  QuantizedActs q;
+  return proj(dev, normed, q, output_weight_);
+}
+
 cut::ComputeHandle LlamaModel::proj(size_t deviceId,
                                     const cut::ComputeHandle &x,
                                     QuantizedActs &xq,
                                     const WeightHandle &w,
                                     uint32_t fusion,
-                                    const cut::ComputeHandle &d) {
+                                    const cut::ComputeHandle &d,
+                                    const cut::ComputeHandle &out,
+                                    uint32_t strideC) {
   auto &ops = opsAt(deviceId);
   const auto xShape = runtime_->store(deviceId).getTensor(x).getShape();
   const uint32_t M = xShape.size() == 2 ? xShape[0] : 1;
@@ -2617,7 +2736,16 @@ cut::ComputeHandle LlamaModel::proj(size_t deviceId,
   };
   if (w.isQ4NK()) {
     const auto &q = quantized();
-    return ops.matmulQ4NK(q.values, q.scales, w.qValues, w.qScales, fusion, d);
+    return ops.matmulQ4NK(q.values, q.scales, w.qValues, w.qScales, w.qSuper,
+                          fusion, d, out, strideC);
+  }
+  if (w.isQ6NK()) {
+    const auto &q = quantized();
+    return ops.matmulQ6NK(q.values, q.scales, w.qValues, w.qHigh, w.qSub,
+                          w.qScales, fusion, d, out, strideC);
+  }
+  if (out) {
+    throw std::runtime_error("proj: a strided output needs a native format");
   }
   // Decode-size M stays on the bandwidth-bound Q8 GEMVs.
   const bool int8Gemm = !int8GemmDisabled() && w.isQ8() && M >= 16 &&
@@ -2759,8 +2887,7 @@ cut::ComputeHandle LlamaModel::forward(int token_id, int pos) {
       // LM head logits + penalty + argmax live in the last segment's CB so
       // sampling needs no extra submit. penaltyFactorsBuffer_ is updated via
       // memcpy before each resubmit.
-      auto logit_result = executeGraph(logitsGraph_, {hidden}, dev);
-      logitsOutput_ = logit_result[0];
+      logitsOutput_ = computeLogits(hidden, dev);
       auto penalized =
           opsAt(dev).repetitionPenalty(logitsOutput_, penaltyFactorsBuffer_);
       argmaxResultBuffer_ = opsAt(dev).reduce(cut::ReduceArgmax, penalized);
@@ -2926,8 +3053,7 @@ int LlamaModel::prefill(const std::vector<int> &tokens) {
 
     // Only compute logits + argmax for the last token
     if (i == tokens.size() - 1) {
-      auto logit_result = executeGraph(logitsGraph_, {hidden}, lastDevice_);
-      logitsOutput_ = logit_result[0];
+      logitsOutput_ = computeLogits(hidden, lastDevice_);
 
       auto penalized = opsAt(lastDevice_)
                            .repetitionPenalty(logitsOutput_,
@@ -3189,8 +3315,7 @@ int LlamaModel::prefillBatchedChunk(const std::vector<int> &tokens,
   opsAt(lastDevice_).barrier();
 
   // RMSNorm + logits matmul (reuse logits graph for single-row)
-  auto logit_result = executeGraph(logitsGraph_, {lastRow}, lastDevice_);
-  logitsOutput_ = logit_result[0];
+  logitsOutput_ = computeLogits(lastRow, lastDevice_);
 
   auto penalized =
       opsAt(lastDevice_).repetitionPenalty(logitsOutput_, penaltyFactorsBuffer_);

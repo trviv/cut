@@ -1,9 +1,10 @@
 // Native CUDA counterpart of MatMulQ4I8NK.shader — keep semantics in lockstep.
 //
-// Prefill GEMM over row-major affine Q4 weights ("Q4NK") with int8
+// Prefill GEMM over row-major Q4 weights ("Q4NK", exact GGUF Q4_K) with int8
 // activations, on integer tensor cores (mma.sync m16n8k32 .s8):
 //   C[m][n] = sum_kb  dA*s * sum_k qA[m][k] * q[n][k]  +  m' * dA*sum_k qA[m][k]
-// Per 32-weight block w = q * s + m' (q in 0..15, Q4_K's d*sc*q - dmin*m);
+// Per 32-weight block w = q * s + m' with s = d*sc, m' = -dmin*m (q in 0..15;
+// 6-bit sc, m bytes in bS, the super block's fp16 (d, dmin) in bDM);
 // 16 bytes hold a block, byte j = q[j] | q[j + 16] << 4, so one 32-bit read
 // masked to low / high nibbles is exactly the k and k + 16 halves of the MMA
 // B fragment. dA and dA*sum(qA) are planes 0 / 1 of aS (Q8QuantizeRows).
@@ -25,9 +26,11 @@ struct PushConstants {
     uint N;
     uint K;
     uint scaleAStride;  // row stride of sA (floats; >= M rounded up to 128)
-    uint scaleBStride;  // row stride of bS (uint32 = (s, m') fp16 pairs)
+    uint scaleBStride;  // row stride of bS ((sc, m) byte pairs)
     uint strideC;       // row stride of C and D (floats)
     uint fusion;
+    uint dmStride;      // row stride of bDM ((d, dmin) fp16 pairs)
+    uint kSplit;        // K blocks per split (0 = no split; see SplitKReduce)
 };
 
 static __device__ __forceinline__ unsigned int cut_q4i8_smem(const void* p) {
@@ -65,6 +68,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) cut_main(const unsigned int
                                     const float* __restrict__ aS,
                                     const unsigned int* __restrict__ bQ,
                                     const unsigned int* __restrict__ bS,
+                                    const unsigned int* __restrict__ bDM,
                                     const float* __restrict__ dataD,
                                     float* __restrict__ dataC,
                                     PushConstants pc) {
@@ -72,7 +76,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) cut_main(const unsigned int
     __shared__ __align__(16) unsigned char Bs[Q4_STAGES][Q4_BN * Q4_BROW];
     __shared__ __align__(16) float sA[Q4_STAGES][Q4_BM];
     __shared__ __align__(16) float sA1[Q4_STAGES][Q4_BM];
-    __shared__ unsigned int sB[Q4_STAGES][Q4_BN];
+    __shared__ float2 sB[Q4_STAGES][Q4_BN];
 
     const uint tid = threadIdx.x;
     const uint warp = tid >> 5;
@@ -87,13 +91,19 @@ extern "C" __global__ void __launch_bounds__(256, 2) cut_main(const unsigned int
     const uint m0 = blockIdx.x * Q4_BM;
     const uint n0 = blockIdx.y * Q4_BN;
     const uint nb = pc.K >> 5;
+    // Split-K: block z covers K blocks [kb0, kb0 + nloc) and writes raw
+    // partial sums to slice z of C (SplitKReduce sums them and applies the
+    // epilogue); without a split z is 0 and nloc = nb.
+    const uint kb0 = pc.kSplit ? blockIdx.z * pc.kSplit : 0u;
+    const uint nloc = pc.kSplit ? min(pc.kSplit, nb - kb0) : nb;
+    float* __restrict__ outC = dataC + (size_t)blockIdx.z * pc.M * pc.strideC;
     const unsigned char* aBytes = reinterpret_cast<const unsigned char*>(aQ);
     const unsigned char* bBytes = reinterpret_cast<const unsigned char*>(bQ);
 
     // Issue the async copies of K-block kb into ring slot st. The weight
-    // (scale, min) pair is a plain load returned to the caller, which stores it
-    // after its MMAs so the load latency overlaps the math.
-    auto issue = [&](uint st, uint kb) -> unsigned int {
+    // (scale, min) pair is plain loads returned to the caller as exact fp32,
+    // which stores it after its MMAs so the load latency overlaps the math.
+    auto issue = [&](uint st, uint kb) -> float2 {
         const uint koff = kb * 32u;
         {
             uint r = tid >> 1, c = (tid & 1u) * 16u;
@@ -109,13 +119,19 @@ extern "C" __global__ void __launch_bounds__(256, 2) cut_main(const unsigned int
             cut_q4i8_cp16(&sA1[st][i * 4u],
                           aS + (size_t)(nb + kb) * pc.scaleAStride + m0 + i * 4u, true);
         }
-        unsigned int sm = 0u;
+        float2 sm = make_float2(0.0f, 0.0f);
         if (tid < Q4_BN) {
             uint gn = n0 + tid;
             bool ok = gn < pc.N;
             cut_q4i8_cp16(&Bs[st][tid * Q4_BROW],
                           bBytes + (size_t)(ok ? gn : 0u) * (pc.K >> 1) + kb * 16u, ok);
-            if (ok) sm = bS[(size_t)gn * pc.scaleBStride + kb];
+            if (ok) {
+                const unsigned int scm = reinterpret_cast<const unsigned short*>(bS)
+                    [(size_t)gn * pc.scaleBStride + kb];
+                unsigned int dmw = bDM[(size_t)gn * pc.dmStride + (kb >> 3)];
+                const float2 f = __half22float2(*reinterpret_cast<__half2*>(&dmw));
+                sm = make_float2(f.x * (float)(scm & 0xFFu), -f.y * (float)(scm >> 8));
+            }
         }
         return sm;
     };
@@ -131,22 +147,22 @@ extern "C" __global__ void __launch_bounds__(256, 2) cut_main(const unsigned int
     // Prologue: fill the first STAGES-1 slots.
     #pragma unroll
     for (uint s = 0; s < Q4_STAGES - 1; ++s) {
-        if (s < nb) {
-            unsigned int sb = issue(s, s);
+        if (s < nloc) {
+            float2 sb = issue(s, kb0 + s);
             if (tid < Q4_BN) sB[s][tid] = sb;
         }
         asm volatile("cp.async.commit_group;\n");
     }
 
-    for (uint kb = 0; kb < nb; ++kb) {
+    for (uint kb = 0; kb < nloc; ++kb) {
         asm volatile("cp.async.wait_group %0;\n" :: "n"(Q4_STAGES - 2));
         __syncthreads();
 
         // Refill the slot consumed last iteration (all warps are past it).
         const uint nk = kb + Q4_STAGES - 1;
         const uint nst = nk % Q4_STAGES;
-        unsigned int sbNext = 0u;
-        if (nk < nb) sbNext = issue(nst, nk);
+        float2 sbNext = make_float2(0.0f, 0.0f);
+        if (nk < nloc) sbNext = issue(nst, kb0 + nk);
         asm volatile("cp.async.commit_group;\n");
 
         const uint st = kb % Q4_STAGES;
@@ -178,8 +194,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) cut_main(const unsigned int
         for (int ni = 0; ni < 4; ++ni) {
             #pragma unroll
             for (int e = 0; e < 2; ++e) {
-                unsigned int sm = sB[st][warpN * 32u + ni * 8u + tig * 2u + e];
-                float2 f = __half22float2(*reinterpret_cast<__half2*>(&sm));
+                const float2 f = sB[st][warpN * 32u + ni * 8u + tig * 2u + e];
                 sb[ni][e] = f.x;
                 mb[ni][e] = f.y;
             }
@@ -202,7 +217,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) cut_main(const unsigned int
         }
 
         // Slot nst is not read before iteration nk, >= 2 barriers from now.
-        if (nk < nb && tid < Q4_BN) sB[nst][tid] = sbNext;
+        if (nk < nloc && tid < Q4_BN) sB[nst][tid] = sbNext;
     }
     asm volatile("cp.async.wait_group 0;\n");
 
@@ -220,7 +235,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) cut_main(const unsigned int
                 for (int e = 0; e < 2; ++e) {
                     if (gn + e < pc.N) {
                         float d = (pc.fusion >= 2u) ? dataD[idx + e] : 0.0f;
-                        dataC[idx + e] = cut_q4i8_epilogue(acc[mi][ni][half_ * 2 + e], d, pc.fusion);
+                        outC[idx + e] = cut_q4i8_epilogue(acc[mi][ni][half_ * 2 + e], d, pc.fusion);
                     }
                 }
             }
