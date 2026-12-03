@@ -1840,9 +1840,14 @@ void LlamaModel::load(const std::string &gguf_path,
   // Initialize penalty factors to 1.0 (no penalty) for the first forward pass
   {
     std::vector<float> ones(config_.vocab_size, 1.0f);
-    penaltyFactorsBuffer_ = runtime_->createTensorMapped(
-        {1, config_.vocab_size}, cut::DataType::Float32, ones.data(),
+    // Device-local, updated sparsely (setPenaltyFactors): the penalty kernel
+    // reads all of it every token, which from host-mapped memory was a 1 MB
+    // PCIe read (~55 us/token at a 248K vocab) plus a 1 MB host rewrite.
+    penaltyFactorsBuffer_ = runtime_->createTensor(
+        {1, config_.vocab_size}, cut::DataType::Float32, ones.data(), false,
         lastDevice_);
+    penaltyHost_.assign(config_.vocab_size, 1.0f);
+    penaltyTouched_.clear();
   }
   argmaxResultBuffer_ = runtime_->createTensorEmpty(
       {1}, cut::DataType::Float32, false, lastDevice_);
@@ -2769,22 +2774,57 @@ int LlamaModel::decodeStep(int token_id, int pos) {
   return static_cast<int>(best);
 }
 
-void LlamaModel::setStopTokensSuppressed(bool suppressed) {
-  std::vector<float> factors(config_.vocab_size, 1.0f);
-  if (suppressed) {
-    if (eos_token_id_ >= 0 &&
-        static_cast<uint32_t>(eos_token_id_) < config_.vocab_size) {
-      factors[eos_token_id_] = 1e9f;
-    }
-    for (int st : stopTokenIds_) {
-      if (st >= 0 && static_cast<uint32_t>(st) < config_.vocab_size) {
-        factors[st] = 1e9f;
-      }
+void LlamaModel::setPenaltyFactors(
+    const std::vector<std::pair<int, float>> &entries) {
+  const int vocab = static_cast<int>(config_.vocab_size);
+  // Target state: 1.0 everywhere except the entries (later entries win).
+  std::vector<std::pair<int, float>> target;
+  for (const auto &e : entries)
+    if (e.first >= 0 && e.first < vocab)
+      target.push_back(e);
+  std::vector<int> candidates = penaltyTouched_;
+  for (const auto &e : target)
+    candidates.push_back(e.first);
+  std::sort(candidates.begin(), candidates.end());
+  candidates.erase(std::unique(candidates.begin(), candidates.end()),
+                   candidates.end());
+  std::vector<float> want(candidates.size(), 1.0f);
+  for (const auto &[id, f] : target)
+    want[std::lower_bound(candidates.begin(), candidates.end(), id) -
+         candidates.begin()] = f;
+
+  std::vector<int> changed;
+  for (size_t i = 0; i < candidates.size(); ++i) {
+    if (penaltyHost_[candidates[i]] != want[i]) {
+      penaltyHost_[candidates[i]] = want[i];
+      changed.push_back(candidates[i]);
     }
   }
-  runtime_->copyToTensor(penaltyFactorsBuffer_, factors.data(),
-                         config_.vocab_size * sizeof(float), 0, 0,
-                         lastDevice_);
+  if (changed.size() > 64) {
+    runtime_->copyToTensor(penaltyFactorsBuffer_, penaltyHost_.data(),
+                           penaltyHost_.size() * sizeof(float), 0, 0,
+                           lastDevice_);
+  } else {
+    for (int id : changed)
+      runtime_->copyToTensor(penaltyFactorsBuffer_, &penaltyHost_[id],
+                             sizeof(float), 0,
+                             static_cast<size_t>(id) * sizeof(float),
+                             lastDevice_);
+  }
+  penaltyTouched_.clear();
+  for (size_t i = 0; i < candidates.size(); ++i)
+    if (want[i] != 1.0f)
+      penaltyTouched_.push_back(candidates[i]);
+}
+
+void LlamaModel::setStopTokensSuppressed(bool suppressed) {
+  std::vector<std::pair<int, float>> entries;
+  if (suppressed) {
+    entries.push_back({eos_token_id_, 1e9f});
+    for (int st : stopTokenIds_)
+      entries.push_back({st, 1e9f});
+  }
+  setPenaltyFactors(entries);
 }
 
 void LlamaModel::forwardPrefill(int token_id, int pos) {
@@ -3221,40 +3261,28 @@ GenerationResult LlamaModel::generate(const std::vector<int> &prompt_tokens,
           : std::max(1, static_cast<int>(prompt_tokens.size()) / 4);
   int generatedCount = 0;
 
-  // Whether the GPU factors are known to be all ones. Without a penalty the
-  // upload is skipped, but the EOS suppression of the first tokens (and any
-  // earlier generate() call) must still be cleared once, or EOS stays
-  // suppressed for the whole generation.
-  bool factorsAreOnes = false;
+  // Penalty factors for the next step: the repetition window, plus the
+  // EOS / stop-token suppression of the first tokens. setPenaltyFactors()
+  // writes only what changed since the previous step (usually 0-2 floats),
+  // and also clears whatever an earlier generate() call left behind.
+  (void)vocabSize;
   auto uploadPenaltyFactors = [&](bool suppressEos = false) {
-    if (!hasPenalty && !suppressEos && factorsAreOnes)
-      return;
-    factorsAreOnes = !hasPenalty && !suppressEos;
-    std::vector<float> factors(vocabSize, 1.0f);
+    std::vector<std::pair<int, float>> entries;
     if (hasPenalty) {
       size_t start = 0;
       if (repeat_last_n > 0 &&
           tokens.size() > static_cast<size_t>(repeat_last_n)) {
         start = tokens.size() - static_cast<size_t>(repeat_last_n);
       }
-      for (size_t i = start; i < tokens.size(); ++i) {
-        int tid = tokens[i];
-        if (tid >= 0 && static_cast<uint32_t>(tid) < vocabSize) {
-          factors[tid] = repeat_penalty;
-        }
-      }
+      for (size_t i = start; i < tokens.size(); ++i)
+        entries.push_back({tokens[i], repeat_penalty});
     }
     if (suppressEos) {
-      if (eos_token_id_ >= 0 &&
-          static_cast<uint32_t>(eos_token_id_) < vocabSize)
-        factors[eos_token_id_] = 1e9f;
-      for (int st : stopTokenIds_) {
-        if (st >= 0 && static_cast<uint32_t>(st) < vocabSize)
-          factors[st] = 1e9f;
-      }
+      entries.push_back({eos_token_id_, 1e9f});
+      for (int st : stopTokenIds_)
+        entries.push_back({st, 1e9f});
     }
-    runtime_->copyToTensor(penaltyFactorsBuffer_, factors.data(),
-                           vocabSize * sizeof(float), 0, 0, lastDevice_);
+    setPenaltyFactors(entries);
   };
 
   // Read argmax result from GPU (4 bytes) after forward completes.

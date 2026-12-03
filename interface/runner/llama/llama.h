@@ -338,7 +338,13 @@ private:
 
   // Pre-allocated buffers for command buffer reuse
   cut::ComputeHandle logitsOutput_;         // stable logits handle
-  cut::ComputeHandle penaltyFactorsBuffer_; // [vocab_size] Float32
+  cut::ComputeHandle penaltyFactorsBuffer_; // [vocab_size] Float32, device
+  // Host mirror of penaltyFactorsBuffer_ and the ids whose factor is not 1.
+  std::vector<float> penaltyHost_;
+  std::vector<int> penaltyTouched_;
+  /// Make the GPU factors 1.0 everywhere except `entries` (id, factor),
+  /// writing only the entries that differ from what the buffer holds.
+  void setPenaltyFactors(const std::vector<std::pair<int, float>> &entries);
   cut::ComputeHandle argmaxResultBuffer_;   // [1] Float32 — argmax output
 
   // GPT-2 BPE tokenization (used when tokenizerModel_ == "gpt2")
