@@ -440,6 +440,10 @@ private:
                 cut::ComputeHandle &v,
                 size_t deviceId);
 
+  /// Single-token attention of q over a layer's cache into attnOutBuffers_.
+  void decodeAttention(cut::Operations &ops, const cut::Tensor &q,
+                       const KVCache &cache, size_t dev);
+
   /// Run one transformer layer: QKV projection → attention → FFN → residual.
   /// Returns the updated hidden state.
   cut::ComputeHandle runLayer(uint32_t layerIdx,

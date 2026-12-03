@@ -2430,6 +2430,24 @@ void LlamaModel::splitQKV(const std::vector<cut::Tensor> &qkv,
   }
 }
 
+// Single-token attention into attnOutBuffers_[dev]. Split-K by default: the
+// one-workgroup-per-head kernel leaves most of the GPU idle and its cost grows
+// with the context; CUT_NO_SPLITK_ATTN=1 restores it for A/B comparisons.
+void LlamaModel::decodeAttention(cut::Operations &ops, const cut::Tensor &q,
+                                 const KVCache &cache, size_t dev) {
+  static const bool kNoSplitK = std::getenv("CUT_NO_SPLITK_ATTN") != nullptr;
+  if (kNoSplitK) {
+    ops.attention(q, cache.k_cache, cache.v_cache, runtimeParamsBuffers_[dev],
+                  config_.n_heads, config_.n_kv_heads, config_.head_dim,
+                  attnOutBuffers_[dev]);
+    return;
+  }
+  ops.attentionSplitK(q, cache.k_cache, cache.v_cache,
+                      runtimeParamsBuffers_[dev], config_.n_heads,
+                      config_.n_kv_heads, config_.head_dim,
+                      attnOutBuffers_[dev]);
+}
+
 cut::ComputeHandle LlamaModel::runLayer(uint32_t layerIdx,
                                         const cut::ComputeHandle &hidden) {
   if (config_.hybrid)
@@ -2465,9 +2483,7 @@ cut::ComputeHandle LlamaModel::runLayer(uint32_t layerIdx,
     ops.cacheWrite(cache.k_cache, k_roped, runtimeParamsBuffers_[dev]);
     ops.cacheWrite(cache.v_cache, v, runtimeParamsBuffers_[dev]);
   }
-  ops.attention(q_roped, cache.k_cache, cache.v_cache,
-                runtimeParamsBuffers_[dev], config_.n_heads,
-                config_.n_kv_heads, config_.head_dim, attnOutBuffers_[dev]);
+  decodeAttention(ops, q_roped, cache, dev);
 
   auto attn_result =
       executeGraph(lg.attnOutputResidual, {attnOutBuffers_[dev], hidden}, dev);
@@ -2524,9 +2540,7 @@ cut::ComputeHandle LlamaModel::runHybridLayer(uint32_t layerIdx,
                                         cache.k_cache, cache.v_cache,
                                         config_.head_dim);
     ops.barrier();
-    ops.attention(q_roped, cache.k_cache, cache.v_cache,
-                  runtimeParamsBuffers_[dev], config_.n_heads,
-                  config_.n_kv_heads, config_.head_dim, attnOutBuffers_[dev]);
+    decodeAttention(ops, q_roped, cache, dev);
     // Output gate: attn *= sigmoid(gate), gate = fused[qdim : 2*qdim].
     ops.sigmoidGateMul(attnOutBuffers_[dev], fused, 1, qdim, qdim, projStride,
                        /*gateOffset=*/qdim);
