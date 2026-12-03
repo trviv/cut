@@ -1786,9 +1786,21 @@ void LlamaModel::load(const std::string &gguf_path,
     std::vector<uint16_t> half(embd.size());
     for (size_t i = 0; i < embd.size(); ++i)
       half[i] = f32ToF16(embd[i]);
-    embeddingTable_ = runtime_->createTensor(
-        {config_.vocab_size, config_.dim}, cut::DataType::Float16, half.data(),
-        false, firstDevice_);
+    // A lookup reads one [dim] row per token, so a big table can live in
+    // host memory (mapped, read over PCIe) at no measurable cost instead of
+    // holding VRAM — llama.cpp keeps token_embd on the host too. 1.9 GB at
+    // Qwen3.5's 248K vocab. CUT_EMBED_DEVICE=1 keeps it in VRAM.
+    static const bool embedDevice = std::getenv("CUT_EMBED_DEVICE") != nullptr;
+    const size_t tableBytes = half.size() * sizeof(uint16_t);
+    if (!embedDevice && tableBytes >= (size_t{256} << 20)) {
+      embeddingTable_ = runtime_->createTensorMapped(
+          {config_.vocab_size, config_.dim}, cut::DataType::Float16,
+          half.data(), firstDevice_, /*preferHost=*/true);
+    } else {
+      embeddingTable_ = runtime_->createTensor(
+          {config_.vocab_size, config_.dim}, cut::DataType::Float16,
+          half.data(), false, firstDevice_);
+    }
   }
 
   // Initialize KV caches with pre-allocated GPU buffers.
