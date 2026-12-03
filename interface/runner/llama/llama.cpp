@@ -620,6 +620,51 @@ static bool requantizeQ4KToAffine(const std::vector<uint8_t> &raw,
   return true;
 }
 
+// Re-encode a Q4_K tensor [N, K] into the row-major affine Q4 layout of
+// WeightHandle::QuantType::Q4_NK, exactly (no requantization): per 32-weight
+// sub-block, scale = d*sc and min = -dmin*m, so w = q * scale + min with the
+// original 4-bit q. values [N, K/2]: 16 bytes per block, byte j holding q[j]
+// (low nibble) and q[j + 16] (high). scaleMin [N, 2*K/32]: (scale, min).
+static bool requantizeQ4KToNK(const std::vector<uint8_t> &raw, uint32_t N,
+                              uint32_t K, std::vector<uint8_t> &values,
+                              std::vector<uint16_t> &scaleMin) {
+  if (K % 256 != 0)
+    return false;
+  const uint32_t blocksK = K / 32;
+  const size_t superPerRow = K / 256;
+  if (raw.size() < static_cast<size_t>(N) * superPerRow * 144)
+    return false;
+  values.assign(static_cast<size_t>(N) * (K / 2), 0);
+  scaleMin.assign(static_cast<size_t>(N) * 2 * blocksK, 0);
+  for (uint32_t n = 0; n < N; ++n) {
+    for (uint32_t s = 0; s < superPerRow; ++s) {
+      const uint8_t *block = raw.data() + ((size_t)n * superPerRow + s) * 144;
+      uint16_t d, dmin;
+      std::memcpy(&d, block, 2);
+      std::memcpy(&dmin, block + 2, 2);
+      const float fd = f16ToF32(d), fdmin = f16ToF32(dmin);
+      const uint8_t *scales = block + 4;
+      const uint8_t *qs = block + 16;
+      for (int g = 0; g < 4; ++g) {
+        for (int h = 0; h < 2; ++h) {
+          uint8_t sc, mm;
+          getScaleMinK4(2 * g + h, scales, sc, mm);
+          const uint32_t b = (s * 256 + g * 64 + h * 32) / 32;
+          scaleMin[((size_t)n * blocksK + b) * 2] = f32ToF16(fd * sc);
+          scaleMin[((size_t)n * blocksK + b) * 2 + 1] = f32ToF16(-fdmin * mm);
+          uint8_t *dst = values.data() + (size_t)n * (K / 2) + (size_t)b * 16;
+          for (uint32_t l = 0; l < 32; ++l) {
+            const uint8_t byte = qs[g * 32 + l];
+            const uint8_t q = (h == 0) ? (byte & 0xF) : (byte >> 4);
+            dst[l & 15] |= static_cast<uint8_t>(q << (l < 16 ? 0 : 4));
+          }
+        }
+      }
+    }
+  }
+  return true;
+}
+
 // Weight types that end up as Float16 GPU weights (natively F16, or via the
 // GPU-dequant path), and can therefore be concatenated into a fused weight.
 // Q8_0/Q4_0 stay quantized (separate values+scales) and are excluded.
@@ -1035,6 +1080,23 @@ WeightHandle LlamaModel::uploadWeightMaybeQuantized(const GGUFReader &reader,
     wh.qCols = cols;
     wh.quantType = WeightHandle::QuantType::Q4_0;
     return wh;
+  }
+
+  if (info.type == GGMLType::Q4_K && !requantDisabled() &&
+      useQ4NK(name, deviceId)) {
+    std::vector<uint8_t> values;
+    std::vector<uint16_t> scaleMin;
+    if (requantizeQ4KToNK(reader.read_tensor_raw(name), rows, cols, values,
+                          scaleMin)) {
+      wh.qValues = runtime_->createTensor({rows, cols / 2}, cut::DataType::Int8,
+                                          values.data(), false, deviceId);
+      wh.qScales =
+          runtime_->createTensor({rows, 2 * (cols / 32)}, cut::DataType::Float16,
+                                 scaleMin.data(), false, deviceId);
+      wh.qCols = cols;
+      wh.quantType = WeightHandle::QuantType::Q4_NK;
+      return wh;
+    }
   }
 
   if (info.type == GGMLType::Q4_K && !requantDisabled() && !affineQ4Disabled()) {
@@ -1908,11 +1970,16 @@ void LlamaModel::load(const std::string &gguf_path,
       auto &lg = layerGraphs_[0];
       graphs.push_back({"QKV Projection", &lg.qkvProjection.preOptGraph,
                         lg.qkvProjection.graph.get(), &lg.qkvProjection.stats});
-      graphs.push_back(
-          {"Attention Output + Residual", &lg.attnOutputResidual.preOptGraph,
-           lg.attnOutputResidual.graph.get(), &lg.attnOutputResidual.stats});
-      graphs.push_back({"FFN + Residual", &lg.ffnResidual.preOptGraph,
-                        lg.ffnResidual.graph.get(), &lg.ffnResidual.stats});
+      if (lg.attnOutputResidual.graph) {
+        graphs.push_back({"Attention Output + Residual",
+                          &lg.attnOutputResidual.preOptGraph,
+                          lg.attnOutputResidual.graph.get(),
+                          &lg.attnOutputResidual.stats});
+      }
+      if (lg.ffnResidual.graph) {
+        graphs.push_back({"FFN + Residual", &lg.ffnResidual.preOptGraph,
+                          lg.ffnResidual.graph.get(), &lg.ffnResidual.stats});
+      }
     }
     graphs.push_back({"Logits", &logitsGraph_.preOptGraph,
                       logitsGraph_.graph.get(), &logitsGraph_.stats});
@@ -2255,22 +2322,35 @@ void LlamaModel::buildGraphTemplates() {
     }
     layerGraphs_[0].qkvProjection = std::move(qkvTpl);
 
-    auto attnTpl = buildAttnOutputResidualGraph(layers_[0], layerDevice_[0]);
-    for (const auto &stat : attnTpl.stats) {
-      totalOptimizations[stat.name] += stat.runCount;
+    // Layers holding Q4_NK weights run their output projection and FFN
+    // through proj() (see runHybridLayer); the graphs cannot read Q4_NK.
+    layerDirect_.assign(config_.n_layers, 0);
+    for (uint32_t i = 0; i < config_.n_layers; ++i) {
+      const auto &L = layers_[i];
+      layerDirect_[i] = L.wo.isQ4NK() || L.w_gate.isQ4NK() ||
+                        L.w_up.isQ4NK() || L.w_down.isQ4NK();
     }
-    layerGraphs_[0].attnOutputResidual = std::move(attnTpl);
 
-    auto ffnTpl = buildFFNResidualGraph(layers_[0], layerDevice_[0]);
-    for (const auto &stat : ffnTpl.stats) {
-      totalOptimizations[stat.name] += stat.runCount;
+    if (!layerDirect_[0]) {
+      auto attnTpl = buildAttnOutputResidualGraph(layers_[0], layerDevice_[0]);
+      for (const auto &stat : attnTpl.stats) {
+        totalOptimizations[stat.name] += stat.runCount;
+      }
+      layerGraphs_[0].attnOutputResidual = std::move(attnTpl);
+
+      auto ffnTpl = buildFFNResidualGraph(layers_[0], layerDevice_[0]);
+      for (const auto &stat : ffnTpl.stats) {
+        totalOptimizations[stat.name] += stat.runCount;
+      }
+      layerGraphs_[0].ffnResidual = std::move(ffnTpl);
     }
-    layerGraphs_[0].ffnResidual = std::move(ffnTpl);
 
     // Build remaining layers (reuse same patterns, multiply stats)
     for (uint32_t i = 1; i < config_.n_layers; ++i) {
       layerGraphs_[i].qkvProjection =
           buildQKVProjectionGraph(layers_[i], layerDevice_[i]);
+      if (layerDirect_[i])
+        continue;
       layerGraphs_[i].attnOutputResidual =
           buildAttnOutputResidualGraph(layers_[i], layerDevice_[i]);
       layerGraphs_[i].ffnResidual =
@@ -2454,9 +2534,82 @@ cut::ComputeHandle LlamaModel::runHybridLayer(uint32_t layerIdx,
     mixerOut = attnOutBuffers_[dev];
   }
 
+  if (layerDirect_[layerIdx]) {
+    // Output projection + residual, then the SwiGLU FFN, with the activation
+    // epilogues fused into the projections.
+    QuantizedActs mixerQ, ffnQ, gateUpQ;
+    auto h = proj(dev, mixerOut, mixerQ, layer.wo, /*add*/ 2, hidden);
+    auto normed = ops.rmsNorm(h, layer.ffn_norm, config_.norm_eps);
+    auto gate = proj(dev, normed, ffnQ, layer.w_gate, /*silu*/ 1);
+    auto gateUp = proj(dev, normed, ffnQ, layer.w_up, /*mul*/ 3, gate);
+    auto out = proj(dev, gateUp, gateUpQ, layer.w_down, /*add*/ 2, h);
+    // Hand the next layer the [dim] shape its graph templates were built with.
+    return runtime_->store(dev).createTensorView(out, 0, {config_.dim},
+                                                 cut::DataType::Float32);
+  }
   auto attn_result = executeGraph(lg.attnOutputResidual, {mixerOut, hidden}, dev);
   auto ffn_result = executeGraph(lg.ffnResidual, {attn_result[0]}, dev);
   return ffn_result[0];
+}
+
+// Debug knob: CUT_NO_I8_GEMM=1 keeps prefill on the generic quantized matmul
+// instead of the int8 tensor-core GEMM, for A/B comparisons.
+static bool int8GemmDisabled() {
+  static const bool off = std::getenv("CUT_NO_I8_GEMM") != nullptr;
+  return off;
+}
+
+bool LlamaModel::useQ4NK(const std::string &name, size_t deviceId) const {
+  static const bool off = std::getenv("CUT_NO_Q4NK") != nullptr;
+  // Hybrid layers only: their every Q4_K matmul goes through proj(). The LM
+  // head stays on the generic path (the logits graph reads it).
+  return !off && config_.hybrid && name.rfind("blk.", 0) == 0 &&
+         runtime_->store(deviceId).caps().int8Mma;
+}
+
+cut::ComputeHandle LlamaModel::proj(size_t deviceId,
+                                    const cut::ComputeHandle &x,
+                                    QuantizedActs &xq,
+                                    const WeightHandle &w,
+                                    uint32_t fusion,
+                                    const cut::ComputeHandle &d) {
+  auto &ops = opsAt(deviceId);
+  const auto xShape = runtime_->store(deviceId).getTensor(x).getShape();
+  const uint32_t M = xShape.size() == 2 ? xShape[0] : 1;
+  auto quantized = [&]() -> const QuantizedActs & {
+    if (!xq.values) {
+      auto q = ops.quantizeRowsQ8(x);
+      xq.values = q.first;
+      xq.scales = q.second;
+    }
+    return xq;
+  };
+  if (w.isQ4NK()) {
+    const auto &q = quantized();
+    return ops.matmulQ4NK(q.values, q.scales, w.qValues, w.qScales, fusion, d);
+  }
+  // Decode-size M stays on the bandwidth-bound Q8 GEMVs.
+  const bool int8Gemm = !int8GemmDisabled() && w.isQ8() && M >= 16 &&
+                        !q8TransposedLayout() &&
+                        runtime_->store(deviceId).caps().int8Mma;
+  if (int8Gemm) {
+    const auto &q = quantized();
+    return ops.matmulQ8I8(q.values, q.scales, w.qValues, w.qScales, fusion, d);
+  }
+  cut::ComputeHandle y;
+  if (fusion == 1) {
+    y = w.isQuantized()
+            ? ops.matmulUnary(cut::UnarySilu, x, w.qValues, w.qScales)
+            : ops.matmulUnary(cut::UnarySilu, x, w.handle);
+    return y;
+  }
+  y = w.isQuantized() ? ops.matmul(x, w.qValues, w.qScales)
+                      : ops.matmul(x, w.handle);
+  if (fusion == 2)
+    return ops.binaryOp(cut::BinaryAdd, y, d);
+  if (fusion == 3)
+    return ops.binaryOp(cut::BinaryMul, y, d);
+  return y;
 }
 
 cut::ComputeHandle
@@ -2468,13 +2621,10 @@ LlamaModel::prefillHybridMixer(uint32_t layerIdx,
   const auto &layer = layers_[layerIdx];
   const size_t dev = layerDevice_[layerIdx];
   auto &ops = opsAt(dev);
-  auto mm = [&](const cut::ComputeHandle &x, const WeightHandle &w) {
-    return w.isQuantized() ? ops.matmul(x, w.qValues, w.qScales)
-                           : ops.matmul(x, w.handle);
-  };
 
   // [N, fusedRows] projection; every op below reads it in place.
-  auto fused = mm(normed, layer.wqkv);
+  QuantizedActs normedQ;
+  auto fused = proj(dev, normed, normedQ, layer.wqkv);
   const uint32_t projStride = (layer.fusedRows + 3) & ~3u;
   ops.barrier();
 
@@ -2514,7 +2664,8 @@ LlamaModel::prefillHybridMixer(uint32_t layerIdx,
                        /*gateOffset=*/qdim);
   }
   ops.barrier();
-  return ops.binaryOp(cut::BinaryAdd, mm(mixerOut, layer.wo), hidden);
+  QuantizedActs mixerQ;
+  return proj(dev, mixerOut, mixerQ, layer.wo, /*fusion=*/2, hidden);
 }
 
 // ============================================================================
@@ -2918,26 +3069,16 @@ int LlamaModel::prefillBatchedChunk(const std::vector<int> &tokens,
     // regressed wall-clock — likely because the per-element fusion read of
     // gateOut at every matmul output cell hurts the FFN-sized matmul's
     // memory traffic more than it saves a dispatch.
-    auto gateOut =
-        layer.w_gate.isQuantized()
-            ? ops.matmulUnary(cut::UnarySilu, ffnNormed, layer.w_gate.qValues,
-                              layer.w_gate.qScales)
-            : ops.matmulUnary(cut::UnarySilu, ffnNormed, layer.w_gate.handle);
-    auto upOut =
-        layer.w_up.isQuantized()
-            ? ops.matmul(ffnNormed, layer.w_up.qValues, layer.w_up.qScales)
-            : ops.matmul(ffnNormed, layer.w_up.handle);
-    auto gateUpResult = ops.binaryOp(cut::BinaryMul, gateOut, upOut);
+    // With the int8 GEMM the multiply and the residual add ride in the GEMM
+    // epilogues and ffnNormed is quantized once for both projections.
+    QuantizedActs ffnQ, gateUpQ;
+    auto gateOut = proj(dev, ffnNormed, ffnQ, layer.w_gate, /*silu*/ 1);
+    auto gateUpResult =
+        proj(dev, ffnNormed, ffnQ, layer.w_up, /*mul*/ 3, gateOut);
 
     // Down projection + residual
-    cut::ComputeHandle down;
-    if (layer.w_down.isQuantized()) {
-      down = ops.matmul(gateUpResult, layer.w_down.qValues,
-                        layer.w_down.qScales);
-    } else {
-      down = ops.matmul(gateUpResult, layer.w_down.handle);
-    }
-    hidden = ops.binaryOp(cut::BinaryAdd, down, hidden);
+    hidden =
+        proj(dev, gateUpResult, gateUpQ, layer.w_down, /*add*/ 2, hidden);
   }
 
   auto tAfterLayers = std::chrono::high_resolution_clock::now();

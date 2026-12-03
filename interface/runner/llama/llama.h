@@ -66,12 +66,16 @@ struct WeightHandle {
   cut::ComputeHandle qScales;
   uint32_t qCols = 0;         // original K dimension (0 = not quantized)
 
-  enum class QuantType { None, Q8_0, Q4_0 };
+  // Q4_NK: row-major affine Q4 for the native int8 kernels (CUDA sm_80+):
+  // qValues Int8 [N, K/2] (per 32-block byte j = q[j] | q[j+16] << 4),
+  // qScales Float16 [N, 2*K/32] (scale, min) pairs. Only proj() reads it.
+  enum class QuantType { None, Q8_0, Q4_0, Q4_NK };
   QuantType quantType = QuantType::None;
 
   bool isQuantized() const { return quantType != QuantType::None; }
   bool isQ8() const { return quantType == QuantType::Q8_0; }
   bool isQ4() const { return quantType == QuantType::Q4_0; }
+  bool isQ4NK() const { return quantType == QuantType::Q4_NK; }
   /// True when this handle holds a usable weight (plain or quantized).
   bool isPresent() const {
     return static_cast<bool>(handle) || static_cast<bool>(qValues);
@@ -441,10 +445,35 @@ private:
   cut::ComputeHandle runLayer(uint32_t layerIdx,
                               const cut::ComputeHandle &hidden);
 
+  /// Whether Q4_K weights of a layer are uploaded as Q4_NK (hybrid models on
+  /// devices with int8 tensor cores; CUT_NO_Q4NK=1 disables).
+  bool useQ4NK(const std::string &name, size_t deviceId) const;
+  /// Layers whose output projection / FFN hold Q4_NK weights: they run those
+  /// parts through proj() instead of the attnOutputResidual / ffnResidual
+  /// graph templates (which are not built for them).
+  std::vector<uint8_t> layerDirect_;
+
   /// runLayer for hybrid (qwen35) models: gated full attention or Gated
   /// DeltaNet mixer, then the shared FFN.
   cut::ComputeHandle runHybridLayer(uint32_t layerIdx,
                                     const cut::ComputeHandle &hidden);
+
+  /// Activations quantized for the int8 GEMM, cached per input so several
+  /// projections of the same tensor (gate + up) quantize it once.
+  struct QuantizedActs {
+    cut::ComputeHandle values, scales;
+  };
+
+  /// Projection y = x * W (+ fused epilogue) for x [M, K] or [K]: the native
+  /// int8 kernels for Q4_NK weights, and for row-major Q8_0 weights at M >= 16
+  /// on devices with int8 tensor cores; otherwise the generic matmul.
+  /// fusion: 0 none, 1 silu(y), 2 y + d, 3 y * d.
+  cut::ComputeHandle proj(size_t deviceId,
+                          const cut::ComputeHandle &x,
+                          QuantizedActs &xq,
+                          const WeightHandle &w,
+                          uint32_t fusion = 0,
+                          const cut::ComputeHandle &d = {});
 
   /// prefillBatched mixer for one hybrid layer over N tokens: returns the
   /// hidden state after the mixer + residual (FFN not included).
