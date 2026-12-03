@@ -65,6 +65,11 @@ AttentionOpNode::AttentionOpNode(TensorStore &store,
                                  const Tensor &preallocOutput,
                                  std::optional<uint32_t> spec)
     : OpNode(Attention, store, spec) {
+  // The kernels stage one head of Q in a 256-float shared array and use one
+  // thread per head element.
+  if (headDim > 256) {
+    throw std::runtime_error("Attention: headDim must be <= 256");
+  }
   // Shader variant selected by cache dtype (F16 cache = F16 shader with
   // mixed-precision: Q/output remain F32, only cache reads are F16).
   dtype_ = store.getTensor(kCache).getDtype();
@@ -388,6 +393,11 @@ BatchedAttentionReadCacheOpNode::BatchedAttentionReadCacheOpNode(
     const Tensor &preallocOutput,
     std::optional<uint32_t> spec)
     : OpNode(Attention, store, spec) {
+  // The kernels stage one head of Q in a 256-float shared array and use one
+  // thread per head element.
+  if (headDim > 256) {
+    throw std::runtime_error("BatchedAttentionReadCache: headDim must be <= 256");
+  }
   dtype_ = store.getTensor(kCache).getDtype();
   batchSize_ = batchSize;
   nHeads_ = nHeads;

@@ -43,7 +43,7 @@ extern "C" __global__ void cut_main(const float* __restrict__ qIn,
     uint seqLen = runtimeParams[1];
     uint tableBase = pos * pc.halfDim;
 
-    __shared__ float sharedQ[128]; // Max head_dim (post-RoPE Q for this head)
+    __shared__ float sharedQ[CUT_ATTN_WG]; // Max head_dim (post-RoPE Q for this head)
     __shared__ float sharedScores[MAX_SEQ_LEN];
     __shared__ float red[CUT_ATTN_NWARPS];
 

@@ -46,7 +46,7 @@ struct PushConstants {
 // Output [N, nHeads * headDim] — always float
 [[vk::binding(8, 0)]] RWStructuredBuffer<float> dataOut;
 
-groupshared float sharedQ[128];            // Max head_dim
+groupshared float sharedQ[WG_SIZE];            // Max head_dim (<= WG_SIZE)
 groupshared float sharedScores[MAX_SEQ_LEN];
 groupshared float sharedReduce[WG_SIZE];
 

@@ -39,7 +39,7 @@ extern "C" __global__ void cut_main(const float* __restrict__ query,
     uint kvH = h / pc.nRep; // KV head index (GQA)
     uint seqLen = runtimeParams[1];
 
-    __shared__ float sharedQ[128]; // Max head_dim
+    __shared__ float sharedQ[CUT_ATTN_WG]; // Max head_dim
     __shared__ float sharedScores[MAX_SEQ_LEN];
     __shared__ float red[CUT_ATTN_NWARPS];
 
@@ -49,14 +49,20 @@ extern "C" __global__ void cut_main(const float* __restrict__ query,
     }
     __syncthreads();
 
-    // Phase 2: Compute attention scores = dot(Q_h, K_t) * scale
-    for (uint t = tid; t < seqLen; t += WG_SIZE) {
-        float dot = 0.0f;
-        uint kBase = t * pc.alignedKvDim + kvH * pc.headDim;
-        for (uint d = 0; d < pc.headDim; d++) {
-            dot += sharedQ[d] * cut_kv_load(kCache[kBase + d]);
+    // Phase 2: one warp per key, lanes striding headDim, so each K row is read
+    // coalesced (a thread per key made every load touch a different row).
+    {
+        const uint warp = tid >> 5, lane = tid & 31u;
+        for (uint t = warp; t < seqLen; t += CUT_ATTN_NWARPS) {
+            uint kBase = t * pc.alignedKvDim + kvH * pc.headDim;
+            float partial = 0.0f;
+            for (uint i = lane; i < pc.headDim; i += 32u)
+                partial += sharedQ[i] * cut_kv_load(kCache[kBase + i]);
+            #pragma unroll
+            for (int o = 16; o > 0; o >>= 1)
+                partial += __shfl_xor_sync(0xffffffffu, partial, o);
+            if (lane == 0u) sharedScores[t] = partial * pc.scale;
         }
-        sharedScores[t] = dot * pc.scale;
     }
     __syncthreads();
 

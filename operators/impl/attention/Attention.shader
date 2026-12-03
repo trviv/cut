@@ -32,7 +32,7 @@ struct PushConstants {
 [[vk::binding(4, 0)]] RWStructuredBuffer<float> dataOut;
 
 // Shared memory — always float for numerical stability
-groupshared float sharedQ[128];            // Max head_dim
+groupshared float sharedQ[WG_SIZE];            // Max head_dim (<= WG_SIZE)
 groupshared float sharedScores[MAX_SEQ_LEN];
 groupshared float sharedReduce[WG_SIZE];
 
@@ -51,14 +51,24 @@ void main(uint3 DTid : SV_DispatchThreadID,
     }
     GroupMemoryBarrierWithGroupSync();
 
-    // Phase 2: Compute attention scores = dot(Q_h, K_t) * scale
-    for (uint t = tid; t < seqLen; t += WG_SIZE) {
-        float dot = 0.0;
-        uint kBase = t * pc.alignedKvDim + kvH * pc.headDim;
-        for (uint d = 0; d < pc.headDim; d++) {
-            dot += sharedQ[d] * float(kCache[kBase + d]);
+    // Phase 2: one wave per key, lanes striding headDim, so each K row is read
+    // coalesced (a thread per key made every load touch a different row).
+    // Wave-size agnostic: the loop bound is uniform within a wave.
+    {
+        uint lanes = WaveGetLaneCount();
+        uint wave = tid / lanes;
+        uint lane = WaveGetLaneIndex();
+        for (uint t = wave; t < seqLen; t += WG_SIZE / lanes) {
+            uint kBase = t * pc.alignedKvDim + kvH * pc.headDim;
+            float partial = 0.0;
+            for (uint i = lane; i < pc.headDim; i += lanes) {
+                partial += sharedQ[i] * float(kCache[kBase + i]);
+            }
+            float dotSum = WaveActiveSum(partial);
+            if (WaveIsFirstLane()) {
+                sharedScores[t] = dotSum * pc.scale;
+            }
         }
-        sharedScores[t] = dot * pc.scale;
     }
     GroupMemoryBarrierWithGroupSync();
 
