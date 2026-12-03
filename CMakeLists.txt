@@ -221,6 +221,7 @@ set(LIB_SOURCES
     operators/impl/maxpool2d/MaxPool2DOp.cpp
     operators/impl/rope/RoPEOp.cpp
     operators/impl/attention/AttentionOp.cpp
+    operators/impl/qgemm/QGemmOp.cpp
     operators/impl/memory/MemoryOp.cpp
     operators/impl/reduce/ReduceOp.cpp
     operators/impl/rmsnorm/RMSNormOp.cpp

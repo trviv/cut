@@ -3605,6 +3605,162 @@ TEST_F(MatrixOpsTest, SigmoidGateMul_MatchesCPU) {
   }
 }
 
+// int8 tensor-core GEMM over quantized activations and row-major Q8_0
+// weights. M and N are deliberately not tile multiples (64 / 128) so the
+// zero-filled tails are exercised; every epilogue mode is checked. The CPU
+// reference quantizes A exactly like Q8QuantizeRows, so the only difference
+// left is fp32 accumulation order.
+TEST_F(MatrixOpsTest, MatMulQ8I8_MatchesCPU) {
+  if (!runtime_->store().caps().int8Mma) {
+    GTEST_SKIP() << "int8 tensor-core GEMM not available on this device";
+  }
+  const uint32_t M = 70, N = 200, K = 256, nb = K / 32;
+  std::mt19937 gen(21);
+  std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
+  std::uniform_int_distribution<int> qdist(-127, 127);
+  std::vector<float> a(M * K), dd(M * N);
+  std::vector<int8_t> wq(N * K);
+  std::vector<uint16_t> ws(N * nb);
+  std::vector<float> wsF(N * nb);
+  for (auto &v : a) v = dist(gen);
+  for (auto &v : dd) v = dist(gen);
+  for (auto &v : wq) v = static_cast<int8_t>(qdist(gen));
+  for (size_t i = 0; i < ws.size(); ++i) {
+    // fp16 scales that are exact in fp16 (multiples of 1/1024).
+    wsF[i] = static_cast<float>(1 + (i * 37) % 200) / 1024.0f;
+    uint32_t bits;
+    std::memcpy(&bits, &wsF[i], sizeof(bits));
+    int32_t exp = static_cast<int32_t>((bits >> 23) & 0xff) - 127 + 15;
+    ws[i] = static_cast<uint16_t>((exp << 10) | ((bits >> 13) & 0x3ff));
+  }
+
+  // Reference: quantize A per 32-block like the kernel, then dequantized dot.
+  std::vector<float> ref(M * N);
+  for (uint32_t m = 0; m < M; ++m) {
+    std::vector<int> qa(K);
+    std::vector<float> sa(nb);
+    for (uint32_t b = 0; b < nb; ++b) {
+      float amax = 0.0f;
+      for (uint32_t i = 0; i < 32; ++i)
+        amax = std::max(amax, std::abs(a[m * K + b * 32 + i]));
+      sa[b] = amax / 127.0f;
+      const float inv = sa[b] > 0.0f ? 1.0f / sa[b] : 0.0f;
+      for (uint32_t i = 0; i < 32; ++i)
+        qa[b * 32 + i] = static_cast<int>(std::nearbyint(a[m * K + b * 32 + i] * inv));
+    }
+    for (uint32_t n = 0; n < N; ++n) {
+      double acc = 0.0;
+      for (uint32_t b = 0; b < nb; ++b) {
+        int isum = 0;
+        for (uint32_t i = 0; i < 32; ++i)
+          isum += qa[b * 32 + i] * wq[n * K + b * 32 + i];
+        acc += double(isum) * sa[b] * wsF[n * nb + b];
+      }
+      ref[m * N + n] = static_cast<float>(acc);
+    }
+  }
+
+  auto bufA = runtime_->createTensor({M, K}, DataType::Float32, a.data());
+  auto bufD = runtime_->createTensor({M, N}, DataType::Float32, dd.data());
+  auto bufWq = runtime_->createTensor({N, K}, DataType::Int8, wq.data());
+  auto bufWs = runtime_->createTensor({N, nb}, DataType::Float16, ws.data());
+  auto [qv, qs] = runtime_->ops().quantizeRowsQ8(bufA);
+
+  std::vector<float> got(M * N);
+  for (uint32_t fusion = 0; fusion <= 3; ++fusion) {
+    auto out = runtime_->ops().matmulQ8I8(qv, qs, bufWq, bufWs, fusion,
+                                          fusion >= 2 ? bufD : Tensor{});
+    runtime_->copyFromTensor(out, got.data(), got.size() * sizeof(float));
+    for (uint32_t i = 0; i < M * N; ++i) {
+      float r = ref[i];
+      if (fusion == 1) r = r / (1.0f + std::exp(-r));
+      if (fusion == 2) r = r + dd[i];
+      if (fusion == 3) r = r * dd[i];
+      ASSERT_NEAR(got[i], r, std::abs(r) * 1e-4f + 1e-3f)
+          << "fusion=" << fusion << " m=" << i / N << " n=" << i % N;
+    }
+  }
+}
+
+// Row-major affine Q4 ("Q4NK") weights against a CPU reference that quantizes
+// A exactly like Q8QuantizeRows: GEMV (M <= 4) and tensor-core GEMM (M = 70,
+// not a tile multiple), every epilogue.
+TEST_F(MatrixOpsTest, MatMulQ4NK_MatchesCPU) {
+  if (!runtime_->store().caps().int8Mma) {
+    GTEST_SKIP() << "int8 tensor-core GEMM not available on this device";
+  }
+  const uint32_t N = 200, K = 256, nb = K / 32;
+  std::mt19937 gen(33);
+  std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
+  std::uniform_int_distribution<int> qdist(0, 15);
+  auto toHalf = [](float f) {
+    uint32_t bits;
+    std::memcpy(&bits, &f, sizeof(bits));
+    const uint32_t sign = bits >> 31;
+    const int32_t exp = static_cast<int32_t>((bits >> 23) & 0xff) - 127 + 15;
+    return static_cast<uint16_t>((sign << 15) | (exp << 10) | ((bits >> 13) & 0x3ff));
+  };
+  // Weights: q in 0..15, fp16-exact scale and (negative) min per block.
+  std::vector<uint8_t> q(N * K), packed(N * K / 2);
+  std::vector<uint16_t> sm(N * 2 * nb);
+  std::vector<float> scale(N * nb), minv(N * nb);
+  for (auto &v : q) v = static_cast<uint8_t>(qdist(gen));
+  for (uint32_t n = 0; n < N; ++n) {
+    for (uint32_t b = 0; b < nb; ++b) {
+      scale[n * nb + b] = static_cast<float>(1 + (n * 7 + b * 13) % 60) / 512.0f;
+      minv[n * nb + b] = -static_cast<float>(1 + (n * 5 + b * 3) % 50) / 256.0f;
+      sm[n * 2 * nb + 2 * b] = toHalf(scale[n * nb + b]);
+      sm[n * 2 * nb + 2 * b + 1] = toHalf(minv[n * nb + b]);
+      for (uint32_t j = 0; j < 16; ++j)
+        packed[n * K / 2 + b * 16 + j] = static_cast<uint8_t>(
+            q[n * K + b * 32 + j] | (q[n * K + b * 32 + j + 16] << 4));
+    }
+  }
+  auto bufWq = runtime_->createTensor({N, K / 2}, DataType::Int8, packed.data());
+  auto bufWs = runtime_->createTensor({N, 2 * nb}, DataType::Float16, sm.data());
+
+  for (uint32_t M : {1u, 3u, 70u}) {
+    std::vector<float> a(M * K), dd(M * N), ref(M * N);
+    for (auto &v : a) v = dist(gen);
+    for (auto &v : dd) v = dist(gen);
+    for (uint32_t m = 0; m < M; ++m) {
+      for (uint32_t n = 0; n < N; ++n) {
+        double acc = 0.0;
+        for (uint32_t b = 0; b < nb; ++b) {
+          float amax = 0.0f;
+          for (uint32_t i = 0; i < 32; ++i)
+            amax = std::max(amax, std::abs(a[m * K + b * 32 + i]));
+          const float d = amax / 127.0f, inv = d > 0.0f ? 1.0f / d : 0.0f;
+          for (uint32_t i = 0; i < 32; ++i) {
+            const double qa = std::nearbyint(a[m * K + b * 32 + i] * inv);
+            acc += qa * d * (q[n * K + b * 32 + i] * double(scale[n * nb + b]) +
+                             minv[n * nb + b]);
+          }
+        }
+        ref[m * N + n] = static_cast<float>(acc);
+      }
+    }
+    auto bufA = runtime_->createTensor({M, K}, DataType::Float32, a.data());
+    auto bufD = runtime_->createTensor({M, N}, DataType::Float32, dd.data());
+    auto [qv, qs] = runtime_->ops().quantizeRowsQ8(bufA);
+    std::vector<float> got(M * N);
+    for (uint32_t fusion = 0; fusion <= 3; ++fusion) {
+      auto out = runtime_->ops().matmulQ4NK(qv, qs, bufWq, bufWs, fusion,
+                                            fusion >= 2 ? bufD : Tensor{});
+      runtime_->copyFromTensor(out, got.data(), got.size() * sizeof(float));
+      for (uint32_t i = 0; i < M * N; ++i) {
+        float r = ref[i];
+        if (fusion == 1) r = r / (1.0f + std::exp(-r));
+        if (fusion == 2) r = r + dd[i];
+        if (fusion == 3) r = r * dd[i];
+        ASSERT_NEAR(got[i], r, std::abs(r) * 1e-4f + 2e-3f)
+            << "M=" << M << " fusion=" << fusion << " m=" << i / N
+            << " n=" << i % N;
+      }
+    }
+  }
+}
+
 // ============================================================================
 // MatMulQ4 Tests
 // ============================================================================

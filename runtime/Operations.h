@@ -396,6 +396,33 @@ public:
                                    const Tensor &preallocOutput = {},
                                    std::optional<uint32_t> spec = {});
 
+  // ===== int8 tensor-core GEMM (CUDA sm_80+, DeviceCaps::int8Mma) =====
+
+  /// Quantize Float32 activations [M, K] to int8 blocks of 32. Returns
+  /// {values Int8 [M, K], scales Float32 [2 * K/32, roundUp(M, 128)]: d, then d * sum(q)}; quantize once
+  /// and reuse for every GEMM that reads the same activations.
+  std::pair<Tensor, Tensor> quantizeRowsQ8(const Tensor &x);
+
+  /// C[M, N] = A * W^T over quantized activations (quantizeRowsQ8) and
+  /// row-major Q8_0 weights (values Int8 [N, K], scales Float16 [N, K/32]).
+  /// fusion: 0 = none, 1 = silu(C), 2 = C + d, 3 = C * d.
+  Tensor matmulQ8I8(const Tensor &aValues,
+                    const Tensor &aScales,
+                    const Tensor &wValues,
+                    const Tensor &wScales,
+                    uint32_t fusion = 0,
+                    const Tensor &d = {});
+
+  /// C[M, N] = A * W^T over quantized activations and row-major affine Q4
+  /// ("Q4NK") weights: values Int8 [N, K/2], (scale, min) Float16 pairs
+  /// [N, 2 * K/32]. Same fusion modes as matmulQ8I8.
+  Tensor matmulQ4NK(const Tensor &aValues,
+                    const Tensor &aScales,
+                    const Tensor &wValues,
+                    const Tensor &wScales,
+                    uint32_t fusion = 0,
+                    const Tensor &d = {});
+
   /// Single-token attention like attention(), split-K over the cache
   /// ("flash-decoding": parallel chunk partials + a merge pass). Dispatches
   /// immediately.

@@ -93,6 +93,9 @@ struct DeviceCaps {
   bool cooperativeMatrix = false; ///< VK_KHR_cooperative_matrix
   bool integerDotProduct = false; ///< VK_KHR_shader_integer_dot_product
   uint32_t subgroupSize = 32;     ///< Device subgroup/warp size
+  /// int8 tensor-core GEMM (CUDA sm_80+ mma.sync.m16n8k32.s8) available as
+  /// the native MatMulQ8I8NK kernel.
+  bool int8Mma = false;
   ComputeBackend backend = ComputeBackend::Vulkan; ///< Active backend.
 };
 

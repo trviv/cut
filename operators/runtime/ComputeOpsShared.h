@@ -337,6 +337,10 @@
 
 #define OP_MATMUL_Q4 374
 
+// int8 x int8 tensor-core GEMM over row-major Q8_0 weights, and the activation
+// quantizer feeding it (CUDA sm_80+).
+#define OP_QUANT_GEMM 376
+
 // =============================================================================
 // Fused binary operations (380)
 // =============================================================================

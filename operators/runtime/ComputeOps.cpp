@@ -378,6 +378,9 @@ const char *operatorName(OperatorEnum op) {
   case MatMulQ8:
     return "MatMulQ8";
 
+  case QuantGemm:
+    return "QuantGemm";
+
   // Quantized Q4 matmul
   case MatMulQ4:
     return "MatMulQ4";

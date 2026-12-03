@@ -89,6 +89,10 @@ CudaCompute::CudaCompute(CudaContextConfig config) {
   // Presence check uses one representative stem (the GemvDot variant); the
   // TiledDot dp4a kernel is generated from the same shaders.json group and
   // registered alongside it, mirroring the coopmat single-stem gate above.
+  // int8 mma.sync (m16n8k32 .s8) and cp.async need sm_80+.
+  caps_.int8Mma =
+      cc >= 80 &&
+      lookupCudaKernelByName("MatMulQ8I8NK_Float32_Float32") != nullptr;
   caps_.integerDotProduct =
       cc >= 61 &&
       lookupCudaKernelByName("MatMulQ8GemvDot_Float32_Float16_Float32") !=

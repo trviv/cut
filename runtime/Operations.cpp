@@ -26,6 +26,7 @@
 #include "impl/unary/UnaryOp.h"
 
 #include "impl/attention/AttentionOp.h"
+#include "impl/qgemm/QGemmOp.h"
 #include "impl/q4transpose/TransposeQ4NibbleOp.h"
 #include "impl/rope/RoPEOp.h"
 #include "impl/sampling/RepetitionPenaltyOp.h"
@@ -1209,6 +1210,39 @@ Tensor Operations::batchedAttentionReadCache(const Tensor &q,
       *store_, q, kCache, vCache, positions, cosTable, sinTable,
       batchSize, nHeads, nKvHeads, headDim, qStride, qOffset,
       preallocOutput, spec);
+  Tensor out = node->output();
+  dispatch(std::move(node));
+  return out;
+}
+
+std::pair<Tensor, Tensor> Operations::quantizeRowsQ8(const Tensor &x) {
+  auto node = std::make_unique<Q8QuantizeRowsOpNode>(*store_, x);
+  std::pair<Tensor, Tensor> out{node->output(), node->scales()};
+  dispatch(std::move(node));
+  return out;
+}
+
+Tensor Operations::matmulQ8I8(const Tensor &aValues,
+                              const Tensor &aScales,
+                              const Tensor &wValues,
+                              const Tensor &wScales,
+                              uint32_t fusion,
+                              const Tensor &d) {
+  auto node = std::make_unique<MatMulQ8I8OpNode>(*store_, aValues, aScales,
+                                                 wValues, wScales, fusion, d);
+  Tensor out = node->output();
+  dispatch(std::move(node));
+  return out;
+}
+
+Tensor Operations::matmulQ4NK(const Tensor &aValues,
+                              const Tensor &aScales,
+                              const Tensor &wValues,
+                              const Tensor &wScales,
+                              uint32_t fusion,
+                              const Tensor &d) {
+  auto node = std::make_unique<MatMulQ4NKOpNode>(*store_, aValues, aScales,
+                                                 wValues, wScales, fusion, d);
   Tensor out = node->output();
   dispatch(std::move(node));
   return out;

@@ -1,0 +1,54 @@
+{
+  "type": "variants",
+  "cpp_prefix": "",
+  "variants": [
+    {
+      "name": "Q8QuantizeRows",
+      "description": "Quantize Float32 activations to int8 Q8_0-style blocks of 32 (values + block-major scales) for MatMulQ8I8NK",
+      "dtype_slots": {
+        "combos": [
+          {
+            "input": "Float32",
+            "output": "Float32"
+          }
+        ]
+      }
+    },
+    {
+      "name": "MatMulQ8I8NK",
+      "description": "int8 x int8 tensor-core GEMM (mma.sync m16n8k32) over quantized activations and row-major [N, K] Q8_0 weights, fused silu/add/mul epilogue",
+      "dtype_slots": {
+        "combos": [
+          {
+            "input": "Float32",
+            "output": "Float32"
+          }
+        ]
+      }
+    },
+    {
+      "name": "GemvQ4NK",
+      "description": "Decode GEMV over row-major affine Q4 (Q4NK) weights with int8 activations (__dp4a), fused silu/add/mul epilogue",
+      "dtype_slots": {
+        "combos": [
+          {
+            "input": "Float32",
+            "output": "Float32"
+          }
+        ]
+      }
+    },
+    {
+      "name": "MatMulQ4I8NK",
+      "description": "int8 tensor-core GEMM over quantized activations and row-major affine Q4 (Q4NK) weights, fused silu/add/mul epilogue",
+      "dtype_slots": {
+        "combos": [
+          {
+            "input": "Float32",
+            "output": "Float32"
+          }
+        ]
+      }
+    }
+  ]
+}
