@@ -11,6 +11,7 @@
 
 #define NSPLIT 8
 #define MAX_CHUNK 256
+#define QREG ((CUT_ATTN_WG + 31) / 32) // Q elements per lane (headDim <= WG)
 
 struct PushConstants {
     uint nHeads;
@@ -26,7 +27,6 @@ extern "C" __global__ void cut_main(const float* __restrict__ query,
                                     const uint* __restrict__ runtimeParams,
                                     float* __restrict__ partial,
                                     PushConstants pc) {
-    __shared__ float sharedQ[CUT_ATTN_WG];
     __shared__ float sharedScores[MAX_CHUNK];
     __shared__ float red[CUT_ATTN_NWARPS];
 
@@ -41,8 +41,15 @@ extern "C" __global__ void cut_main(const float* __restrict__ query,
     const uint n = t1 > t0 ? t1 - t0 : 0u;
     const size_t outBase = (size_t)(h * NSPLIT + split) * (pc.headDim + 2);
 
-    if (tid < pc.headDim) sharedQ[tid] = query[h * pc.headDim + tid];
-    __syncthreads();
+    // Each lane's share of the query, Q[lane + 32j], lives in registers: the
+    // scoring loop below reads exactly those elements for every key.
+    const uint lane0 = tid & 31u;
+    float qr[QREG];
+    #pragma unroll
+    for (uint j = 0; j < QREG; ++j) {
+        const uint d = lane0 + 32u * j;
+        qr[j] = d < pc.headDim ? query[h * pc.headDim + d] : 0.0f;
+    }
 
     // The chunk is scored in tiles of MAX_CHUNK keys with an online softmax
     // (running max m, sum l and V accumulator acc), so any context length
@@ -55,8 +62,11 @@ extern "C" __global__ void cut_main(const float* __restrict__ query,
         for (uint i = warp; i < tn; i += CUT_ATTN_NWARPS) {
             const uint kBase = (t0 + base + i) * pc.alignedKvDim + kvH * pc.headDim;
             float p = 0.0f;
-            for (uint d = lane; d < pc.headDim; d += 32u)
-                p += sharedQ[d] * cut_kv_load(kCache[kBase + d]);
+            #pragma unroll
+            for (uint j = 0; j < QREG; ++j) {
+                const uint d = lane + 32u * j;
+                if (d < pc.headDim) p += qr[j] * cut_kv_load(kCache[kBase + d]);
+            }
             #pragma unroll
             for (int o = 16; o > 0; o >>= 1) p += __shfl_xor_sync(0xffffffffu, p, o);
             if (lane == 0u) sharedScores[i] = p * pc.scale;
