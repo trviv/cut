@@ -4,7 +4,8 @@
 // Batched attention reading a pre-populated K/V cache (see
 // BatchedKVCacheWrite); Q gets RoPE inline. One workgroup per (head, token);
 // threads collaborate on the per-token softmax over seqLen = pos+1 cache
-// positions. Output: dataOut[N, nHeads * headDim]. Dispatch:
+// positions, scored in tiles of MAX_SEQ_LEN keys with an online softmax so any
+// context length fits. Output: dataOut[N, nHeads * headDim]. Dispatch:
 // (nHeads, batchSize, 1).
 #include "ComputeOpsShared.h"
 #include "AttentionCommon.cuh"
@@ -13,7 +14,7 @@
 #define WG_SIZE 256
 #endif
 #ifndef MAX_SEQ_LEN
-#define MAX_SEQ_LEN 2048
+#define MAX_SEQ_LEN 2048 // keys per scoring tile
 #endif
 
 struct PushConstants {
@@ -62,12 +63,18 @@ extern "C" __global__ void cut_main(const float* __restrict__ qIn,
     }
     __syncthreads();
 
-    // Phase 2: one warp per key, lanes striding headDim, so each K row is read
-    // coalesced (a thread per key made every load touch a different row).
-    {
-        const uint warp = tid >> 5, lane = tid & 31u;
-        for (uint t = warp; t < seqLen; t += CUT_ATTN_NWARPS) {
-            uint kBase = t * pc.alignedKvDim + kvH * pc.headDim;
+    // Phases 2-4 per tile of up to MAX_SEQ_LEN keys, merged with an online
+    // softmax (running max m, sum l, V accumulator acc).
+    const uint warp = tid >> 5, lane = tid & 31u;
+    float m = -1e30f, l = 0.0f, acc = 0.0f;
+    for (uint base = 0; base < seqLen; base += MAX_SEQ_LEN) {
+        const uint tn = min((uint)MAX_SEQ_LEN, seqLen - base);
+
+        // Phase 2: one warp per key, lanes striding headDim, so each K row is
+        // read coalesced (a thread per key made every load touch a different
+        // row).
+        for (uint t = warp; t < tn; t += CUT_ATTN_NWARPS) {
+            uint kBase = (base + t) * pc.alignedKvDim + kvH * pc.headDim;
             float partial = 0.0f;
             for (uint i = lane; i < pc.headDim; i += 32u)
                 partial += sharedQ[i] * cut_kv_load(kCache[kBase + i]);
@@ -76,36 +83,35 @@ extern "C" __global__ void cut_main(const float* __restrict__ qIn,
                 partial += __shfl_xor_sync(0xffffffffu, partial, o);
             if (lane == 0u) sharedScores[t] = partial * pc.scale;
         }
-    }
-    __syncthreads();
+        __syncthreads();
 
-    // Phase 3: softmax (warp-shuffle block reductions; all 256 threads call)
-    float localMax = -1e30f;
-    for (uint t = tid; t < seqLen; t += WG_SIZE) {
-        localMax = fmaxf(localMax, sharedScores[t]);
-    }
-    float maxScore = cut_block_reduce_max(localMax, red, tid);
+        // Phase 3: softmax (warp-shuffle block reductions; all 256 threads call)
+        float localMax = -1e30f;
+        for (uint t = tid; t < tn; t += WG_SIZE)
+            localMax = fmaxf(localMax, sharedScores[t]);
+        const float mNew = fmaxf(m, cut_block_reduce_max(localMax, red, tid));
+        const float corr = expf(m - mNew);
 
-    float localSum = 0.0f;
-    for (uint t = tid; t < seqLen; t += WG_SIZE) {
-        sharedScores[t] = expf(sharedScores[t] - maxScore);
-        localSum += sharedScores[t];
-    }
-    float sumExp = cut_block_reduce_sum(localSum, red, tid);
-
-    for (uint t = tid; t < seqLen; t += WG_SIZE) {
-        sharedScores[t] /= sumExp;
-    }
-    __syncthreads();
-
-    // Phase 4: weighted sum of V
-    uint outStride = pc.nHeads * pc.headDim;
-    if (tid < pc.headDim) {
-        float acc = 0.0f;
-        for (uint t = 0; t < seqLen; t++) {
-            acc += sharedScores[t]
-                 * cut_kv_load(vCache[t * pc.alignedKvDim + kvH * pc.headDim + tid]);
+        float localSum = 0.0f;
+        for (uint t = tid; t < tn; t += WG_SIZE) {
+            sharedScores[t] = expf(sharedScores[t] - mNew);
+            localSum += sharedScores[t];
         }
-        dataOut[tokenIdx * outStride + h * pc.headDim + tid] = acc;
+        // Its barriers also publish the exp scores to the V pass below.
+        l = l * corr + cut_block_reduce_sum(localSum, red, tid);
+        m = mNew;
+
+        // Phase 4: weighted sum of V
+        if (tid < pc.headDim) {
+            acc *= corr;
+            for (uint t = 0; t < tn; t++)
+                acc += sharedScores[t]
+                     * cut_kv_load(vCache[(base + t) * pc.alignedKvDim + kvH * pc.headDim + tid]);
+        }
+        __syncthreads(); // the next tile overwrites sharedScores
     }
+
+    uint outStride = pc.nHeads * pc.headDim;
+    if (tid < pc.headDim)
+        dataOut[tokenIdx * outStride + h * pc.headDim + tid] = acc / l;
 }

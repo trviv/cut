@@ -1458,11 +1458,14 @@ void LlamaModel::load(const std::string &gguf_path,
               << " exceeds model context_length=" << model_ctx << ", capping\n";
     config_.max_seq_len = model_ctx;
   }
-  // The attention kernels stage one score per cached position in a fixed
-  // shared-memory array (MAX_SEQ_LEN in operators/impl/attention); a longer
-  // cache would write past it.
+  // The default attention kernels (split-K decode, batched prefill) score the
+  // cache tile by tile and take any length. The single-pass decode kernel
+  // behind CUT_NO_SPLITK_ATTN stages one score per cached position in a
+  // fixed shared-memory array (MAX_SEQ_LEN in operators/impl/attention), so
+  // it keeps the old cap.
   constexpr uint32_t kMaxAttentionCtx = 2048;
-  if (config_.max_seq_len > kMaxAttentionCtx) {
+  if (std::getenv("CUT_NO_SPLITK_ATTN") != nullptr &&
+      config_.max_seq_len > kMaxAttentionCtx) {
     std::cout << "WARNING: n_ctx=" << config_.max_seq_len
               << " exceeds the attention kernels' limit of " << kMaxAttentionCtx
               << " positions, capping\n";

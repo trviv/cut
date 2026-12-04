@@ -6584,9 +6584,10 @@ TEST_F(AttentionTest, SingleHeadBasic) {
 
 // Split-K decode attention against the CPU reference at the Qwen3.5 geometry
 // (16 query / 4 KV heads, head_dim 256), with a fp32 and a fp16 cache, from a
-// single position (most chunks empty) to the 2048-position maximum.
+// single position (most chunks empty) past 2048 positions, where each chunk
+// spans several 256-key scoring tiles.
 TEST_F(AttentionTest, SplitK_MatchesCPU) {
-  const uint32_t nHeads = 16, nKvHeads = 4, headDim = 256, maxSeq = 2048;
+  const uint32_t nHeads = 16, nKvHeads = 4, headDim = 256, maxSeq = 6000;
   const uint32_t dim = nHeads * headDim, kvDim = nKvHeads * headDim;
   auto qData = generateTestData<float>(dim, 7);
   auto kData = generateTestData<float>(maxSeq * kvDim, 8);
@@ -6621,7 +6622,7 @@ TEST_F(AttentionTest, SplitK_MatchesCPU) {
   auto k16 = runtime_->createTensor({maxSeq, kvDim}, DataType::Float16, kHalf.data());
   auto v16 = runtime_->createTensor({maxSeq, kvDim}, DataType::Float16, vHalf.data());
 
-  for (uint32_t seqLen : {1u, 7u, 513u, 2048u}) {
+  for (uint32_t seqLen : {1u, 7u, 513u, 2048u, 2049u, 6000u}) {
     uint32_t params[2] = {seqLen - 1, seqLen};
     auto rp = runtime_->createTensor({2}, DataType::UInt32, params);
     auto expected =
@@ -6636,6 +6637,88 @@ TEST_F(AttentionTest, SplitK_MatchesCPU) {
       for (uint32_t i = 0; i < dim; ++i) {
         ASSERT_NEAR(got[i], expected[i], 2e-3f)
             << "seqLen=" << seqLen << " half=" << half << " i=" << i;
+      }
+    }
+  }
+}
+
+// Batched (prefill) attention over a pre-filled cache at positions past 2048,
+// where the scalar kernel scores the keys in several 2048-key tiles. Identity
+// RoPE tables (cos 1, sin 0) keep Q as given so cpuAttention is the reference.
+// The fp32 cache runs the scalar kernel on every backend; the fp16 one the
+// tensor-core flash kernel where available.
+TEST_F(AttentionTest, BatchedReadCache_LongContext_MatchesCPU) {
+  const uint32_t nHeads = 16, nKvHeads = 4, headDim = 256, maxSeq = 5000;
+  const uint32_t dim = nHeads * headDim, kvDim = nKvHeads * headDim;
+  const uint32_t halfDim = headDim / 2;
+  const std::vector<uint32_t> positions = {0u, 2047u, 2048u, 4999u};
+  const uint32_t N = static_cast<uint32_t>(positions.size());
+  auto qData = generateTestData<float>(N * dim, 17);
+  auto kData = generateTestData<float>(maxSeq * kvDim, 18);
+  auto vData = generateTestData<float>(maxSeq * kvDim, 19);
+  // fp16-exact cache values so both cache dtypes share one reference.
+  auto toHalf = [](float f) {
+    uint32_t bits;
+    std::memcpy(&bits, &f, sizeof(bits));
+    const uint32_t sign = bits >> 31;
+    const int32_t exp = static_cast<int32_t>((bits >> 23) & 0xff) - 127 + 15;
+    if (exp <= 0)
+      return static_cast<uint16_t>(sign << 15);
+    return static_cast<uint16_t>((sign << 15) | (exp << 10) |
+                                 ((bits >> 13) & 0x3ff));
+  };
+  auto toFloat = [](uint16_t h) {
+    const uint32_t sign = h >> 15, exp = (h >> 10) & 0x1f, mant = h & 0x3ff;
+    if (exp == 0)
+      return 0.0f;
+    const uint32_t bits =
+        (sign << 31) | ((exp + 127 - 15) << 23) | (mant << 13);
+    float f;
+    std::memcpy(&f, &bits, sizeof(f));
+    return f;
+  };
+  std::vector<uint16_t> kHalf(kData.size()), vHalf(vData.size());
+  for (size_t i = 0; i < kData.size(); ++i) {
+    kHalf[i] = toHalf(kData[i]);
+    kData[i] = toFloat(kHalf[i]);
+    vHalf[i] = toHalf(vData[i]);
+    vData[i] = toFloat(vHalf[i]);
+  }
+  std::vector<float> cosTbl(maxSeq * halfDim, 1.0f),
+      sinTbl(maxSeq * halfDim, 0.0f);
+
+  auto q = runtime_->createTensor({N, dim}, DataType::Float32, qData.data());
+  auto pos = runtime_->createTensor({N}, DataType::UInt32, positions.data());
+  auto cosT = runtime_->createTensor({maxSeq * halfDim}, DataType::Float32,
+                                     cosTbl.data());
+  auto sinT = runtime_->createTensor({maxSeq * halfDim}, DataType::Float32,
+                                     sinTbl.data());
+  auto k32 =
+      runtime_->createTensor({maxSeq, kvDim}, DataType::Float32, kData.data());
+  auto v32 =
+      runtime_->createTensor({maxSeq, kvDim}, DataType::Float32, vData.data());
+  auto k16 =
+      runtime_->createTensor({maxSeq, kvDim}, DataType::Float16, kHalf.data());
+  auto v16 =
+      runtime_->createTensor({maxSeq, kvDim}, DataType::Float16, vHalf.data());
+
+  for (int half = 0; half < 2; ++half) {
+    auto out = runtime_->ops().batchedAttentionReadCache(
+        q, half ? k16 : k32, half ? v16 : v32, pos, cosT, sinT, N, nHeads,
+        nKvHeads, headDim, /*qStride=*/dim, /*qOffset=*/0);
+    runtime_->flush();
+    std::vector<float> got(N * dim);
+    runtime_->copyFromTensor(out, got.data(), got.size() * sizeof(float));
+    for (uint32_t t = 0; t < N; ++t) {
+      std::vector<float> qRow(qData.begin() + t * dim,
+                              qData.begin() + (t + 1) * dim);
+      auto expected = cpuAttention(qRow, kData, vData, positions[t] + 1,
+                                   headDim, nHeads, nKvHeads);
+      for (uint32_t i = 0; i < dim; ++i) {
+        // The flash kernel (fp16 cache on CUDA) rounds Q and the softmax
+        // weights to fp16: ~0.3% of the |10| output range at 5000 keys.
+        ASSERT_NEAR(got[t * dim + i], expected[i], half ? 0.04f : 2e-3f)
+            << "pos=" << positions[t] << " half=" << half << " i=" << i;
       }
     }
   }

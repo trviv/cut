@@ -3,7 +3,7 @@
 %DTYPE_DEFINES_INPUT%
 
 #define WG_SIZE 256
-#define MAX_SEQ_LEN 2048
+#define MAX_SEQ_LEN 2048 // keys per scoring tile
 
 // Batched attention compute (Phases 1-4 of the old BatchedFusedAttention).
 // Reads K/V cache that must have already been populated by a prior dispatch
@@ -13,7 +13,8 @@
 // Dispatch: (nHeads, batchSize, 1)
 //
 // One workgroup per (head, token). Within a workgroup, threads collaborate
-// on the per-token softmax over `seqLen = pos+1` cache positions.
+// on the per-token softmax over `seqLen = pos+1` cache positions, scored in
+// tiles of MAX_SEQ_LEN keys with an online softmax so any context length fits.
 struct PushConstants {
     uint batchSize;
     uint nHeads;
@@ -78,15 +79,22 @@ void main(uint3 GTid : SV_GroupThreadID, uint3 Gid : SV_GroupID) {
     }
     GroupMemoryBarrierWithGroupSync();
 
-    // Phase 2: one wave per key, lanes striding headDim, so each K row is read
-    // coalesced (a thread per key made every load touch a different row).
-    // Wave-size agnostic: the loop bound is uniform within a wave.
-    {
-        uint lanes = WaveGetLaneCount();
-        uint wave = tid / lanes;
-        uint lane = WaveGetLaneIndex();
-        for (uint t = wave; t < seqLen; t += WG_SIZE / lanes) {
-            uint kBase = t * pc.alignedKvDim + kvH * pc.headDim;
+    // Phases 2-4 per tile of up to MAX_SEQ_LEN keys, merged with an online
+    // softmax (running max m, sum l, V accumulator acc).
+    uint lanes = WaveGetLaneCount();
+    uint wave = tid / lanes;
+    uint lane = WaveGetLaneIndex();
+    float m = -1e30;
+    float l = 0.0;
+    float acc = 0.0;
+    for (uint base = 0; base < seqLen; base += MAX_SEQ_LEN) {
+        uint tn = min((uint)MAX_SEQ_LEN, seqLen - base);
+
+        // Phase 2: one wave per key, lanes striding headDim, so each K row is
+        // read coalesced (a thread per key made every load touch a different
+        // row). Wave-size agnostic: the loop bound is uniform within a wave.
+        for (uint t = wave; t < tn; t += WG_SIZE / lanes) {
+            uint kBase = (base + t) * pc.alignedKvDim + kvH * pc.headDim;
             float partial = 0.0;
             for (uint i = lane; i < pc.headDim; i += lanes) {
                 partial += sharedQ[i] * float(kCache[kBase + i]);
@@ -96,52 +104,56 @@ void main(uint3 GTid : SV_GroupThreadID, uint3 Gid : SV_GroupID) {
                 sharedScores[t] = dotSum * pc.scale;
             }
         }
-    }
-    GroupMemoryBarrierWithGroupSync();
+        GroupMemoryBarrierWithGroupSync();
 
-    // Phase 3: softmax
-    float localMax = -1e30;
-    for (uint t = tid; t < seqLen; t += WG_SIZE) {
-        localMax = max(localMax, sharedScores[t]);
-    }
-    sharedReduce[tid] = localMax;
-    GroupMemoryBarrierWithGroupSync();
-    for (uint s = WG_SIZE / 2; s > 0; s >>= 1) {
-        if (tid < s) {
-            sharedReduce[tid] = max(sharedReduce[tid], sharedReduce[tid + s]);
+        // Phase 3: softmax
+        float localMax = -1e30;
+        for (uint t1 = tid; t1 < tn; t1 += WG_SIZE) {
+            localMax = max(localMax, sharedScores[t1]);
         }
+        sharedReduce[tid] = localMax;
+        GroupMemoryBarrierWithGroupSync();
+        for (uint s = WG_SIZE / 2; s > 0; s >>= 1) {
+            if (tid < s) {
+                sharedReduce[tid] = max(sharedReduce[tid], sharedReduce[tid + s]);
+            }
+            GroupMemoryBarrierWithGroupSync();
+        }
+        float mNew = max(m, sharedReduce[0]);
+        GroupMemoryBarrierWithGroupSync();
+        float corr = exp(m - mNew);
+
+        float localSum = 0.0;
+        for (uint t2 = tid; t2 < tn; t2 += WG_SIZE) {
+            float e = exp(sharedScores[t2] - mNew);
+            sharedScores[t2] = e;
+            localSum += e;
+        }
+        sharedReduce[tid] = localSum;
+        GroupMemoryBarrierWithGroupSync();
+        for (uint s2 = WG_SIZE / 2; s2 > 0; s2 >>= 1) {
+            if (tid < s2) {
+                sharedReduce[tid] += sharedReduce[tid + s2];
+            }
+            GroupMemoryBarrierWithGroupSync();
+        }
+        l = l * corr + sharedReduce[0];
+        m = mNew;
+
+        // Phase 4: weighted sum of V
+        if (tid < pc.headDim) {
+            acc *= corr;
+            for (uint t3 = 0; t3 < tn; t3++) {
+                acc += sharedScores[t3]
+                     * float(vCache[(base + t3) * pc.alignedKvDim + kvH * pc.headDim + tid]);
+            }
+        }
+        // The next tile overwrites sharedScores and sharedReduce.
         GroupMemoryBarrierWithGroupSync();
     }
-    float maxScore = sharedReduce[0];
 
-    float localSum = 0.0;
-    for (uint t = tid; t < seqLen; t += WG_SIZE) {
-        sharedScores[t] = exp(sharedScores[t] - maxScore);
-        localSum += sharedScores[t];
-    }
-    sharedReduce[tid] = localSum;
-    GroupMemoryBarrierWithGroupSync();
-    for (uint s = WG_SIZE / 2; s > 0; s >>= 1) {
-        if (tid < s) {
-            sharedReduce[tid] += sharedReduce[tid + s];
-        }
-        GroupMemoryBarrierWithGroupSync();
-    }
-    float sumExp = sharedReduce[0];
-
-    for (uint t = tid; t < seqLen; t += WG_SIZE) {
-        sharedScores[t] /= sumExp;
-    }
-    GroupMemoryBarrierWithGroupSync();
-
-    // Phase 4: weighted sum of V
     uint outStride = pc.nHeads * pc.headDim;
     if (tid < pc.headDim) {
-        float acc = 0.0;
-        for (uint t = 0; t < seqLen; t++) {
-            acc += sharedScores[t]
-                 * float(vCache[t * pc.alignedKvDim + kvH * pc.headDim + tid]);
-        }
-        dataOut[tokenIdx * outStride + h * pc.headDim + tid] = acc;
+        dataOut[tokenIdx * outStride + h * pc.headDim + tid] = acc / l;
     }
 }
