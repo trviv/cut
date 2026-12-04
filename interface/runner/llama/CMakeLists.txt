@@ -53,7 +53,7 @@ if(BUILD_GGUF_SERVER)
     )
     FetchContent_MakeAvailable(httplib nlohmann_json)
 
-    add_executable(gguf_server server.cpp)
+    add_executable(gguf_server server.cpp anthropic_api.cpp)
     target_link_libraries(gguf_server PRIVATE llama_runner httplib::httplib nlohmann_json::nlohmann_json)
     target_compile_definitions(gguf_server PRIVATE
         MODELS_DIR="${CMAKE_SOURCE_DIR}/models"

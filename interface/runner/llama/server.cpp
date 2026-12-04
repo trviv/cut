@@ -6,10 +6,15 @@
  *
  * Usage:
  *   gguf_server <model.gguf> [--port 8080] [--host 0.0.0.0]
- *               [--max-tokens 128] [--no-chat]
+ *               [--max-tokens 128] [--no-chat] [--no-think]
+ *
+ * Besides its own endpoints it serves the OpenAI chat/completions API and the
+ * Anthropic Messages API (POST /v1/messages, with tool use), so Claude Code
+ * can run against it via ANTHROPIC_BASE_URL.
  */
 
 #include "Runtime.h"
+#include "anthropic_api.h"
 #include "llama.h"
 
 #include <httplib.h>
@@ -26,6 +31,7 @@
 #include <functional>
 #include <iomanip>
 #include <iostream>
+#include <memory>
 #include <mutex>
 #include <sstream>
 #include <string>
@@ -49,6 +55,7 @@ struct ServerConfig {
   int defaultMaxTokens = 128;
   float defaultRepeatPenalty = 1.05f;
   bool noChat = false;
+  bool thinking = true;  // /v1/messages: let the model reason first
   std::string devices;   // "vulkan:1,vulkan:2" etc.; "" = one default device
   uint32_t ctxSize = 0;  // 0 = model default
 };
@@ -57,16 +64,18 @@ static ServerConfig parseArgs(int argc, char *argv[]) {
   ServerConfig cfg;
 
   if (argc < 2) {
-    std::cerr << "Usage: gguf_server <model.gguf> [options]\n"
-              << "Options:\n"
-              << "  --port N           HTTP port (default: 8080)\n"
-              << "  --host ADDR        Bind address (default: 0.0.0.0)\n"
-              << "  --max-tokens N     Default max tokens (default: 128)\n"
-              << "  --repeat-penalty F Default repeat penalty (default: 1.05)\n"
-              << "  --no-chat          Disable ChatML wrapping\n"
-              << "  --devices STR      Device list, e.g. \"vulkan:1,vulkan:2\""
-                 " or \"cuda:0,vulkan:2\"\n"
-              << "  --ctx-size N       Context size (default: model default)\n";
+    std::cerr
+        << "Usage: gguf_server <model.gguf> [options]\n"
+        << "Options:\n"
+        << "  --port N           HTTP port (default: 8080)\n"
+        << "  --host ADDR        Bind address (default: 0.0.0.0)\n"
+        << "  --max-tokens N     Default max tokens (default: 128)\n"
+        << "  --repeat-penalty F Default repeat penalty (default: 1.05)\n"
+        << "  --no-chat          Disable ChatML wrapping\n"
+        << "  --no-think         /v1/messages: skip the model's reasoning\n"
+        << "  --devices STR      Device list, e.g. \"vulkan:1,vulkan:2\""
+           " or \"cuda:0,vulkan:2\"\n"
+        << "  --ctx-size N       Context size (default: model default)\n";
     std::exit(1);
   }
 
@@ -84,6 +93,8 @@ static ServerConfig parseArgs(int argc, char *argv[]) {
       cfg.defaultRepeatPenalty = static_cast<float>(std::atof(argv[++i]));
     } else if (arg == "--no-chat") {
       cfg.noChat = true;
+    } else if (arg == "--no-think") {
+      cfg.thinking = false;
     } else if (arg == "--devices" && i + 1 < argc) {
       cfg.devices = argv[++i];
     } else if (arg == "--ctx-size" && i + 1 < argc) {
@@ -208,6 +219,12 @@ static void log(const std::string &msg) {
   std::strftime(buf, sizeof(buf), "%H:%M:%S", std::localtime(&t));
   std::cout << "[" << buf << "." << std::setfill('0') << std::setw(3)
             << ms.count() << "] " << msg << std::endl;
+}
+
+/// CUT_SERVER_DEBUG=1 logs each /v1/messages prompt tail and raw output.
+static bool serverDebug() {
+  static const bool on = std::getenv("CUT_SERVER_DEBUG") != nullptr;
+  return on;
 }
 
 int main(int argc, char *argv[]) {
@@ -583,6 +600,25 @@ int main(int argc, char *argv[]) {
   const std::string modelId = modelIdFromPath(cfg.modelPath);
   std::atomic<uint64_t> requestCounter{0};
 
+  // Tokenizes a prompt, reusing the cached tokens when the prompt extends the
+  // text they encode, so the shared prefix tokenizes exactly as it was fed.
+  // Caller must hold modelMutex.
+  const std::vector<int> bosOnly = model.tokenize("");
+  auto tokenizePrompt = [&model, &kv, &bosOnly](const std::string &text) {
+    if (kv.textValid && text.size() > kv.text.size() &&
+        text.compare(0, kv.text.size(), kv.text) == 0) {
+      std::vector<int> tokens = kv.tokens;
+      std::vector<int> suffix = model.tokenize(text.substr(kv.text.size()));
+      size_t skip = 0;
+      if (!bosOnly.empty() && suffix.size() >= bosOnly.size() &&
+          std::equal(bosOnly.begin(), bosOnly.end(), suffix.begin()))
+        skip = bosOnly.size();
+      tokens.insert(tokens.end(), suffix.begin() + skip, suffix.end());
+      return tokens;
+    }
+    return model.tokenize(text);
+  };
+
   // Core greedy generation loop. Caller must hold modelMutex. Calls
   // onDelta(textDelta) for each newly visible UTF-8-complete chunk.
   // Returns {finishReason, completionTokens, fullText}.
@@ -818,14 +854,21 @@ int main(int argc, char *argv[]) {
   server.Get("/v1/models",
              [&](const httplib::Request &, httplib::Response &res) {
                log("GET /v1/models");
-               json resp = {{"object", "list"},
-                            {"data", json::array({json{
-                                         {"id", modelId},
-                                         {"object", "model"},
-                                         {"created",
-                                          static_cast<int64_t>(
-                                              std::time(nullptr))},
-                                         {"owned_by", "cut"}}})}};
+               // OpenAI and Anthropic list shapes in one response.
+               json resp = {
+                   {"object", "list"},
+                   {"data",
+                    json::array({json{
+                        {"id", modelId},
+                        {"object", "model"},
+                        {"type", "model"},
+                        {"display_name", modelId},
+                        {"created", static_cast<int64_t>(std::time(nullptr))},
+                        {"created_at", "1970-01-01T00:00:00Z"},
+                        {"owned_by", "cut"}}})},
+                   {"has_more", false},
+                   {"first_id", modelId},
+                   {"last_id", modelId}};
                res.set_content(resp.dump(), "application/json");
              });
 
@@ -916,6 +959,307 @@ int main(int argc, char *argv[]) {
       log(std::string("  Error: ") + e.what());
       res.status = 500;
       res.set_content(errorJson(e.what()).dump(), "application/json");
+    }
+  });
+
+  // =========================================================================
+  // Anthropic Messages API (Claude Code: ANTHROPIC_BASE_URL=http://host:port).
+  // Tools are rendered in the model's chat template and its XML tool calls
+  // returned as tool_use blocks. Greedy decoding; temperature etc. ignored.
+  // =========================================================================
+
+  anthropic::RawTurnCache rawTurns; // guarded by modelMutex
+
+  auto anthropicError = [](httplib::Response &res, int status,
+                           const std::string &type, const std::string &msg) {
+    res.status = status;
+    json err = {{"type", "error"},
+                {"error", {{"type", type}, {"message", msg}}}};
+    res.set_content(err.dump(), "application/json");
+  };
+
+  // Renders the request, tokenizes it (reusing cached tokens) and fills the
+  // generation parameters. Caller holds modelMutex. Returns false after
+  // setting an error response.
+  auto prepareMessages = [&](const anthropic::ojson &body, bool &thinking,
+                             GenParams &params,
+                             httplib::Response &res) -> bool {
+    if (!body.contains("messages") || !body["messages"].is_array() ||
+        body["messages"].empty()) {
+      anthropicError(res, 400, "invalid_request_error",
+                     "messages: at least one message is required");
+      return false;
+    }
+    thinking = cfg.thinking;
+    if (body.contains("thinking") && body["thinking"].is_object() &&
+        body["thinking"].value("type", "") == "disabled")
+      thinking = false;
+    params.promptText = anthropic::renderPrompt(body, thinking, rawTurns);
+    params.promptTokens = tokenizePrompt(params.promptText);
+    params.maxTokens = body.value("max_tokens", cfg.defaultMaxTokens);
+    params.minNewTokens = 1;
+    params.stream = body.value("stream", false);
+    if (body.contains("stop_sequences") && body["stop_sequences"].is_array())
+      for (const auto &st : body["stop_sequences"])
+        if (st.is_string())
+          params.stopStrings.push_back(st.get<std::string>());
+    const size_t maxSeqLen = model.config().max_seq_len;
+    if (params.promptTokens.size() + 1 >= maxSeqLen) {
+      // Claude Code recognizes this wording and offers to compact.
+      anthropicError(
+          res, 400, "invalid_request_error",
+          "prompt is too long: " + std::to_string(params.promptTokens.size()) +
+              " tokens > " + std::to_string(maxSeqLen - 1) + " maximum");
+      return false;
+    }
+    const int room =
+        static_cast<int>(maxSeqLen - params.promptTokens.size() - 1);
+    params.maxTokens = std::max(1, std::min(params.maxTokens, room));
+    return true;
+  };
+
+  auto stopReason = [](const anthropic::ParsedOutput &out,
+                       const std::string &finishReason) -> std::string {
+    if (!out.toolCalls.empty())
+      return "tool_use";
+    return finishReason == "length" ? "max_tokens" : "end_turn";
+  };
+
+  auto logMessages = [](const char *what, const GenParams &p, bool thinking) {
+    log(std::string("POST ") + what +
+        " | prompt_tokens=" + std::to_string(p.promptTokens.size()) +
+        " max_tokens=" + std::to_string(p.maxTokens) +
+        (thinking ? " thinking" : "") + (p.stream ? " stream" : ""));
+  };
+
+  // --- POST /v1/messages/count_tokens ---
+  server.Post("/v1/messages/count_tokens", [&](const httplib::Request &req,
+                                               httplib::Response &res) {
+    try {
+      const auto body = anthropic::ojson::parse(req.body);
+      std::lock_guard<std::mutex> lock(modelMutex);
+      const bool thinking = cfg.thinking;
+      const auto tokens =
+          model.tokenize(anthropic::renderPrompt(body, thinking, rawTurns));
+      res.set_content(json{{"input_tokens", tokens.size()}}.dump(),
+                      "application/json");
+    } catch (const std::exception &e) {
+      anthropicError(res, 400, "invalid_request_error", e.what());
+    }
+  });
+
+  // --- POST /v1/messages ---
+  server.Post("/v1/messages", [&](const httplib::Request &req,
+                                  httplib::Response &res) {
+    try {
+      auto body =
+          std::make_shared<anthropic::ojson>(anthropic::ojson::parse(req.body));
+      const std::string model = body->value("model", modelId);
+      const std::string msgId = "msg_cut_" +
+                                std::to_string(std::time(nullptr)) + "_" +
+                                std::to_string(requestCounter.fetch_add(1));
+
+      std::unique_lock<std::mutex> lock(modelMutex);
+      bool thinking = true;
+      GenParams params;
+      if (!prepareMessages(*body, thinking, params, res))
+        return;
+      logMessages("/v1/messages", params, thinking);
+      if (serverDebug())
+        log("  Prompt tail:\n" +
+            params.promptText.substr(
+                params.promptText.size() -
+                std::min<size_t>(params.promptText.size(), 1500)));
+
+      if (!params.stream) {
+        const auto t0 = std::chrono::steady_clock::now();
+        auto [finishReason, nTokens, text] = runGeneration(params, nullptr);
+        if (serverDebug())
+          log("  Raw output:\n" + text);
+        auto out = anthropic::parseOutput(text, thinking, (*body)["tools"]);
+        rawTurns.put(anthropic::assistantKey(out),
+                     anthropic::generationPrefix(thinking) + text);
+        json content = json::array();
+        if (!out.thinking.empty())
+          content.push_back({{"type", "thinking"},
+                             {"thinking", out.thinking},
+                             {"signature", ""}});
+        if (!out.text.empty())
+          content.push_back({{"type", "text"}, {"text", out.text}});
+        for (const auto &c : out.toolCalls)
+          content.push_back({{"type", "tool_use"},
+                             {"id", c.id},
+                             {"name", c.name},
+                             {"input", json::parse(c.input.dump())}});
+        const double ms = std::chrono::duration<double, std::milli>(
+                              std::chrono::steady_clock::now() - t0)
+                              .count();
+        log("  Done: " + std::to_string(nTokens) + " tokens, " +
+            std::to_string(out.toolCalls.size()) + " tool calls in " +
+            std::to_string(static_cast<int>(ms)) + "ms");
+        json resp = {{"id", msgId},
+                     {"type", "message"},
+                     {"role", "assistant"},
+                     {"model", model},
+                     {"content", content},
+                     {"stop_reason", stopReason(out, finishReason)},
+                     {"stop_sequence", nullptr},
+                     {"usage",
+                      {{"input_tokens", params.promptTokens.size()},
+                       {"output_tokens", nTokens}}}};
+        res.set_content(resp.dump(), "application/json");
+        return;
+      }
+
+      // Streaming: the provider runs after this handler returns, so the
+      // lock and request move into shared state.
+      struct MsgStream {
+        std::unique_lock<std::mutex> lock;
+        GenParams params;
+        bool thinking = true;
+        std::shared_ptr<anthropic::ojson> body;
+        std::string id, model;
+      };
+      auto st = std::make_shared<MsgStream>();
+      st->lock = std::move(lock);
+      st->params = std::move(params);
+      st->thinking = thinking;
+      st->body = body;
+      st->id = msgId;
+      st->model = model;
+      res.set_header("Cache-Control", "no-cache");
+      res.set_chunked_content_provider(
+          "text/event-stream",
+          [st, &runGeneration, &rawTurns,
+           stopReason](size_t, httplib::DataSink &sink) -> bool {
+            auto send = [&](const char *event, const json &data) {
+              const std::string chunk = std::string("event: ") + event +
+                                        "\ndata: " + data.dump() + "\n\n";
+              sink.write(chunk.data(), chunk.size());
+            };
+            int index = -1;       // current content block
+            std::string openType; // "", "thinking" or "text"
+            auto closeBlock = [&] {
+              if (openType.empty())
+                return;
+              if (openType == "thinking")
+                send("content_block_delta",
+                     {{"type", "content_block_delta"},
+                      {"index", index},
+                      {"delta",
+                       {{"type", "signature_delta"}, {"signature", ""}}}});
+              send("content_block_stop",
+                   {{"type", "content_block_stop"}, {"index", index}});
+              openType.clear();
+            };
+            auto emitDelta = [&](const std::string &type,
+                                 const std::string &delta) {
+              if (openType != type) {
+                closeBlock();
+                ++index;
+                openType = type;
+                json block = type == "thinking"
+                                 ? json{{"type", "thinking"},
+                                        {"thinking", ""},
+                                        {"signature", ""}}
+                                 : json{{"type", "text"}, {"text", ""}};
+                send("content_block_start", {{"type", "content_block_start"},
+                                             {"index", index},
+                                             {"content_block", block}});
+              }
+              json d =
+                  type == "thinking"
+                      ? json{{"type", "thinking_delta"}, {"thinking", delta}}
+                      : json{{"type", "text_delta"}, {"text", delta}};
+              send("content_block_delta", {{"type", "content_block_delta"},
+                                           {"index", index},
+                                           {"delta", d}});
+            };
+            try {
+              const auto t0 = std::chrono::steady_clock::now();
+              send("message_start",
+                   {{"type", "message_start"},
+                    {"message",
+                     {{"id", st->id},
+                      {"type", "message"},
+                      {"role", "assistant"},
+                      {"model", st->model},
+                      {"content", json::array()},
+                      {"stop_reason", nullptr},
+                      {"stop_sequence", nullptr},
+                      {"usage",
+                       {{"input_tokens", st->params.promptTokens.size()},
+                        {"output_tokens", 0}}}}}});
+              std::string soFar, thinkingText, text;
+              anthropic::OutputStreamer streamer(
+                  st->thinking,
+                  [&](const std::string &d) {
+                    thinkingText += d;
+                    emitDelta("thinking", d);
+                  },
+                  [&](const std::string &d) {
+                    text += d;
+                    emitDelta("text", d);
+                  });
+              auto [finishReason, nTokens, full] =
+                  runGeneration(st->params, [&](const std::string &delta) {
+                    soFar += delta;
+                    streamer.feed(soFar);
+                  });
+              if (serverDebug())
+                log("  Raw output:\n" + full);
+              auto out = streamer.finish(full, (*st->body)["tools"]);
+              out.thinking = thinkingText;
+              out.text = text;
+              closeBlock();
+              for (const auto &c : out.toolCalls) {
+                ++index;
+                send("content_block_start", {{"type", "content_block_start"},
+                                             {"index", index},
+                                             {"content_block",
+                                              {{"type", "tool_use"},
+                                               {"id", c.id},
+                                               {"name", c.name},
+                                               {"input", json::object()}}}});
+                send("content_block_delta",
+                     {{"type", "content_block_delta"},
+                      {"index", index},
+                      {"delta",
+                       {{"type", "input_json_delta"},
+                        {"partial_json", c.input.dump()}}}});
+                send("content_block_stop",
+                     {{"type", "content_block_stop"}, {"index", index}});
+              }
+              rawTurns.put(anthropic::assistantKey(out),
+                           anthropic::generationPrefix(st->thinking) + full);
+              send("message_delta",
+                   {{"type", "message_delta"},
+                    {"delta",
+                     {{"stop_reason", stopReason(out, finishReason)},
+                      {"stop_sequence", nullptr}}},
+                    {"usage", {{"output_tokens", nTokens}}}});
+              send("message_stop", {{"type", "message_stop"}});
+              const double ms = std::chrono::duration<double, std::milli>(
+                                    std::chrono::steady_clock::now() - t0)
+                                    .count();
+              log("  Done: " + std::to_string(nTokens) + " tokens, " +
+                  std::to_string(out.toolCalls.size()) + " tool calls in " +
+                  std::to_string(static_cast<int>(ms)) + "ms");
+            } catch (const std::exception &e) {
+              log(std::string("  Stream error: ") + e.what());
+              send("error",
+                   {{"type", "error"},
+                    {"error", {{"type", "api_error"}, {"message", e.what()}}}});
+            }
+            sink.done();
+            return true;
+          });
+    } catch (const json::exception &e) {
+      anthropicError(res, 400, "invalid_request_error",
+                     std::string("Invalid JSON: ") + e.what());
+    } catch (const std::exception &e) {
+      log(std::string("  Error: ") + e.what());
+      anthropicError(res, 500, "api_error", e.what());
     }
   });
 
