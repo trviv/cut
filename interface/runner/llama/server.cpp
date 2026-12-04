@@ -1151,10 +1151,13 @@ int main(int argc, char *argv[]) {
   // inputs, nothing else in between) is dropped and the turn ends with a
   // note instead, so a stuck model cannot fill the context with repeats.
   // Returns the note to add as text, or "" when the calls go through.
-  auto breakToolLoop = [](const anthropic::ojson &body,
-                          anthropic::ParsedOutput &out) -> std::string {
-    if (!anthropic::repeatsRecentToolCalls(body, out.toolCalls, 2))
+  auto breakToolLoop =
+      [&rawTurns](const anthropic::ojson &body,
+                  anthropic::ParsedOutput &out) -> std::string {
+    if (!anthropic::repeatsRecentToolCalls(body, out.toolCalls, 2, &rawTurns)) {
+      rawTurns.putCalls(out.toolCalls);
       return "";
+    }
     const auto &c = out.toolCalls.front();
     std::string input = c.input.dump();
     if (input.size() > 200)

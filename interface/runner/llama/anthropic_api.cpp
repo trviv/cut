@@ -448,30 +448,69 @@ renderPrompt(const ojson &body, bool thinking, const RawTurnCache &rawTurns) {
   return out;
 }
 
+namespace {
+
+/// Comparable form of one tool call: sorted keys (nlohmann::json), trimmed
+/// strings, and a Bash command without a leading "cd <dir> &&", which
+/// Claude Code strips before echoing the call back.
+std::string canonicalCall(const std::string &name, const ojson &input) {
+  nlohmann::json in = nlohmann::json::parse(input.dump());
+  if (in.is_object()) {
+    for (auto &[k, v] : in.items())
+      if (v.is_string())
+        v = trim(v.get<std::string>());
+    if (name == "Bash" && in.contains("command") && in["command"].is_string()) {
+      std::string cmd = in["command"].get<std::string>();
+      if (cmd.rfind("cd ", 0) == 0) {
+        const size_t amp = cmd.find("&&");
+        if (amp != std::string::npos &&
+            cmd.find_first_of(";|\n", 0) > amp) // a plain "cd X && ..." only
+          cmd = trim(cmd.substr(amp + 2));
+      }
+      in["command"] = cmd;
+    }
+  }
+  return nlohmann::json{{"name", name}, {"input", in}}.dump();
+}
+
+} // namespace
+
+void RawTurnCache::putCalls(const std::vector<ToolCall> &calls) {
+  for (const auto &c : calls)
+    put("call:" + c.id, canonicalCall(c.name, c.input));
+}
+
+const std::string *RawTurnCache::findCall(const std::string &id) const {
+  return find("call:" + id);
+}
+
 bool repeatsRecentToolCalls(const ojson &body,
                             const std::vector<ToolCall> &calls,
-                            int turns) {
+                            int turns,
+                            const RawTurnCache *generated) {
   if (calls.empty() || turns <= 0 || !body.contains("messages"))
     return false;
-  // Compared as nlohmann::json (sorted keys): the client may echo inputs
-  // with a different key order.
-  using njson = nlohmann::json;
-  njson mine = njson::array();
+  std::vector<std::string> mine;
   for (const auto &c : calls)
-    mine.push_back({{"name", c.name}, {"input", njson::parse(c.input.dump())}});
+    mine.push_back(canonicalCall(c.name, c.input));
   int matched = 0;
   const auto &msgs = body["messages"];
   for (auto it = msgs.rbegin(); it != msgs.rend() && matched < turns; ++it) {
     if (it->value("role", "") != "assistant")
       continue;
-    njson theirs = njson::array();
+    std::vector<std::string> theirs;
     if (it->contains("content") && (*it)["content"].is_array())
-      for (const auto &b : (*it)["content"])
-        if (b.value("type", "") == "tool_use")
-          theirs.push_back(
-              {{"name", b.value("name", "")},
-               {"input", b.contains("input") ? njson::parse(b["input"].dump())
-                                             : njson::object()}});
+      for (const auto &b : (*it)["content"]) {
+        if (b.value("type", "") != "tool_use")
+          continue;
+        const std::string *known =
+            generated ? generated->findCall(b.value("id", "")) : nullptr;
+        theirs.push_back(
+            known ? *known
+                  : canonicalCall(b.value("name", ""), b.contains("input")
+                                                           ? b["input"]
+                                                           : ojson::object()));
+      }
     if (theirs != mine)
       return false;
     ++matched;

@@ -53,8 +53,14 @@ public:
   void put(const std::string &key, const std::string &raw);
   const std::string *find(const std::string &key) const;
 
+  /// Records tool calls as this server generated them, by tool_use id. The
+  /// client may echo a normalized input back (Claude Code drops a leading
+  /// "cd <cwd> &&" from Bash commands), so repeat detection compares these.
+  void putCalls(const std::vector<ToolCall> &calls);
+  const std::string *findCall(const std::string &id) const;
+
 private:
-  static constexpr size_t kMaxEntries = 256;
+  static constexpr size_t kMaxEntries = 1024;
   std::map<std::string, std::string> entries_;
   std::vector<std::string> order_;
 };
@@ -81,10 +87,12 @@ parseOutput(const std::string &generated, bool thinking, const ojson &tools);
 
 /// True when @p calls (non-empty) are the same tools with the same inputs as
 /// those of each of the last @p turns assistant turns in the request: the
-/// model is stuck repeating one action.
+/// model is stuck repeating one action. Earlier calls are taken from
+/// @p generated when it knows their ids, else from the request's echo.
 bool repeatsRecentToolCalls(const ojson &body,
                             const std::vector<ToolCall> &calls,
-                            int turns);
+                            int turns,
+                            const RawTurnCache *generated = nullptr);
 
 /// Incremental splitter for streaming. feed() takes the full text generated
 /// so far and reports newly final thinking / text through the callbacks;
