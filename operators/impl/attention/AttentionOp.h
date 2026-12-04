@@ -420,6 +420,8 @@ public:
   ThreadSize dispatchSize() const override;
   std::vector<uint8_t> pushConstants() const override;
   std::string displayName() const override { return "AttentionSplit"; }
+  /// Chunks per head (the partials AttentionCombineOpNode merges).
+  uint32_t nSplit() const { return kNumSplits; }
 
 private:
   DataType cacheDtype_;
@@ -429,7 +431,7 @@ private:
 class AttentionCombineOpNode : public OpNode {
 public:
   AttentionCombineOpNode(TensorStore &store, const Tensor &partial,
-                         uint32_t nHeads, uint32_t headDim,
+                         uint32_t nHeads, uint32_t headDim, uint32_t nSplit,
                          const Tensor &preallocOutput = {});
   DataType outputDtype() const override { return DataType::Float32; }
   std::optional<std::vector<uint32_t>> shader() const override;
@@ -440,7 +442,7 @@ public:
   std::string displayName() const override { return "AttentionCombine"; }
 
 private:
-  uint32_t nHeads_, headDim_;
+  uint32_t nHeads_, headDim_, nSplit_;
 };
 
 /// Gated DeltaNet prefill path (N >= GatedDeltaNetOpNode's fused path's

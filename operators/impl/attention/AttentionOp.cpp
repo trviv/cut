@@ -866,8 +866,10 @@ AttentionCombineOpNode::AttentionCombineOpNode(TensorStore &store,
                                                const Tensor &partial,
                                                uint32_t nHeads,
                                                uint32_t headDim,
+                                               uint32_t nSplit,
                                                const Tensor &preallocOutput)
-    : OpNode(Attention, store), nHeads_(nHeads), headDim_(headDim) {
+    : OpNode(Attention, store), nHeads_(nHeads), headDim_(headDim),
+      nSplit_(nSplit) {
   inputs_ = {partial};
   output_ = preallocOutput
                 ? preallocOutput
@@ -880,8 +882,8 @@ std::optional<std::vector<uint32_t>> AttentionCombineOpNode::shader() const {
 
 std::vector<uint8_t> AttentionCombineOpNode::pushConstants() const {
   struct {
-    uint32_t headDim;
-  } pc{headDim_};
+    uint32_t headDim, nSplit;
+  } pc{headDim_, nSplit_};
   return toBytes(pc);
 }
 

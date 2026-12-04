@@ -1345,10 +1345,11 @@ Tensor Operations::attentionSplitK(const Tensor &q,
   auto split = std::make_unique<AttentionSplitOpNode>(
       *store_, q, kCache, vCache, runtimeParams, nHeads, nKvHeads, headDim);
   Tensor partial = split->output();
+  const uint32_t nSplit = split->nSplit();
   dispatch(std::move(split));
   barrier();
   auto combine = std::make_unique<AttentionCombineOpNode>(
-      *store_, partial, nHeads, headDim, preallocOutput);
+      *store_, partial, nHeads, headDim, nSplit, preallocOutput);
   Tensor out = combine->output();
   dispatch(std::move(combine));
   return out;
