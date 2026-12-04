@@ -290,6 +290,10 @@ public:
   void setProfilingEnabled(bool enabled);
 
 private:
+  /// Drops the recorded decode command buffers so the next decodeStep
+  /// re-records them.
+  void invalidateDecodeGraphs();
+
   LlamaConfig config_;
   cut::Runtime *runtime_ = nullptr;
 

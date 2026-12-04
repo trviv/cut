@@ -3522,6 +3522,11 @@ int LlamaModel::prefillBatchedChunk(const std::vector<int> &tokens,
   auto penalized =
       opsAt(lastDevice_).repetitionPenalty(logitsOutput_, penaltyFactorsBuffer_);
   argmaxResultBuffer_ = opsAt(lastDevice_).reduce(cut::ReduceArgmax, penalized);
+  // Recorded decode command buffers write their argmax into the buffer this
+  // just replaced; re-record them, or decodeStep would keep returning this
+  // prefill's token (matters when decoding resumes after extending a
+  // sequence, e.g. the server's prompt cache).
+  invalidateDecodeGraphs();
 
   auto tAfterLogits = std::chrono::high_resolution_clock::now();
 
@@ -4397,6 +4402,12 @@ std::string LlamaModel::detokenize(const std::vector<int> &tokens) const {
 
 void LlamaModel::setProfilingEnabled(bool enabled) {
   runtime_->setProfilingEnabled(enabled);
+}
+
+void LlamaModel::invalidateDecodeGraphs() {
+  cachedDecodeCBs_.clear();
+  segmentDecodeOut_.clear();
+  decodeCBCached_ = false;
 }
 
 void LlamaModel::resetCache() {
