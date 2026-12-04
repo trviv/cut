@@ -208,7 +208,7 @@ std::vector<ToolCall> parseToolCalls(const std::string &s, const ojson &tools) {
 
 /// One flattened chat message in template terms.
 struct Item {
-  std::string role; // user | assistant | tool
+  std::string role; // user | assistant | tool | system
   std::string content;
   std::string reasoning;
   std::vector<ToolCall> calls;
@@ -301,6 +301,26 @@ renderPrompt(const ojson &body, bool thinking, const RawTurnCache &rawTurns) {
       }
     }
   }
+  // Claude Code also sends role "system" messages (environment, skills).
+  // Those ahead of the first assistant turn join the system prompt, which
+  // stays fixed across the conversation; later ones render as system turns
+  // in place (the chat template allows system only first, but a mid-chat
+  // system turn reads better than passing it off as the user).
+  const ojson messages = body.value("messages", ojson::array());
+  for (const auto &msg : messages) {
+    const std::string role = msg.value("role", "user");
+    if (role == "assistant")
+      break;
+    if (role != "system")
+      continue;
+    const std::string text =
+        trim(contentText(msg.contains("content") ? msg["content"] : ojson("")));
+    if (text.empty())
+      continue;
+    if (!system.empty())
+      system += "\n\n";
+    system += text;
+  }
   system = trim(system);
 
   std::string out;
@@ -333,10 +353,17 @@ renderPrompt(const ojson &body, bool thinking, const RawTurnCache &rawTurns) {
   // Flatten the Messages API turns: a user message's tool_result blocks
   // become tool messages, its other blocks a user message.
   std::vector<Item> items;
-  for (const auto &msg : body.value("messages", ojson::array())) {
+  bool seenAssistant = false;
+  for (const auto &msg : messages) {
     const std::string role = msg.value("role", "user");
     const ojson content = msg.contains("content") ? msg["content"] : ojson("");
+    if (role == "system") {
+      if (seenAssistant)
+        items.push_back({"system", contentText(content)});
+      continue; // otherwise already part of the system prompt
+    }
     if (role == "assistant") {
+      seenAssistant = true;
       Item it;
       it.role = "assistant";
       it.raw = rawTurns.find(assistantKey(content));
@@ -396,8 +423,9 @@ renderPrompt(const ojson &body, bool thinking, const RawTurnCache &rawTurns) {
 
   for (size_t i = 0; i < items.size(); ++i) {
     const Item &it = items[i];
-    if (it.role == "user") {
-      out += "<|im_start|>user\n" + trim(it.content) + "<|im_end|>\n";
+    if (it.role == "user" || it.role == "system") {
+      out +=
+          "<|im_start|>" + it.role + "\n" + trim(it.content) + "<|im_end|>\n";
     } else if (it.role == "assistant") {
       out += "<|im_start|>assistant\n";
       if (it.raw) {
