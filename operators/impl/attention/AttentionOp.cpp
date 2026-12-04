@@ -2,6 +2,7 @@
 #include "AttentionShaders.generated.h"
 #include "TensorStore.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <stdexcept>
@@ -830,8 +831,21 @@ AttentionSplitOpNode::AttentionSplitOpNode(TensorStore &store, const Tensor &q,
   if (headDim > 256) {
     throw std::runtime_error("AttentionSplit: headDim must be <= 256");
   }
+  if (nKvHeads == 0 || nHeads % nKvHeads != 0) {
+    throw std::runtime_error(
+        "AttentionSplit: nHeads must be a multiple of nKvHeads");
+  }
   cacheDtype_ = store.getTensor(kCache).getDtype();
   alignedKvDim_ = alignedTo4(nKvHeads * headDim);
+  // Heads per workgroup: the whole GQA group when it fits, else the largest
+  // power of two dividing it.
+  const uint32_t nRep = nHeads / nKvHeads;
+  group_ = nRep <= kMaxGroup ? nRep
+                             : (nRep % 4 == 0   ? 4
+                                : nRep % 2 == 0 ? 2
+                                                : 1);
+  const uint32_t groups = nHeads / group_;
+  nSplit_ = std::clamp<uint32_t>(kTargetGroups / groups, 8, kMaxSplits);
   inputs_ = {q, kCache, vCache, runtimeParams};
   output_ = store.createTensorEmpty(outputShape(), DataType::Float32);
 }
@@ -846,19 +860,25 @@ size_t AttentionSplitOpNode::shaderKey() const {
 }
 
 std::vector<uint32_t> AttentionSplitOpNode::outputShape() const {
-  return {nHeads_ * kNumSplits * (headDim_ + 2)};
+  return {nHeads_ * nSplit_ * (headDim_ + 2)};
 }
 
 ThreadSize AttentionSplitOpNode::dispatchSize() const {
-  return {nHeads_ * kNumSplits * 256, 1, 1};
+  return {nHeads_ / group_ * nSplit_ * 256, 1, 1};
 }
 
 std::vector<uint8_t> AttentionSplitOpNode::pushConstants() const {
   struct {
     uint32_t nHeads, headDim, alignedKvDim, nRep;
     float scale;
-  } pc{nHeads_, headDim_, alignedKvDim_, nHeads_ / nKvHeads_,
-       1.0f / std::sqrt(static_cast<float>(headDim_))};
+    uint32_t nSplit, group;
+  } pc{nHeads_,
+       headDim_,
+       alignedKvDim_,
+       nHeads_ / nKvHeads_,
+       1.0f / std::sqrt(static_cast<float>(headDim_)),
+       nSplit_,
+       group_};
   return toBytes(pc);
 }
 

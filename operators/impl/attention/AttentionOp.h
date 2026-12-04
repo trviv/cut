@@ -404,12 +404,19 @@ private:
 };
 
 /// Split-K ("flash-decoding") single-token attention: AttentionSplitOpNode
-/// scores kNumSplits run-time-sized chunks of each head's cache in parallel,
+/// scores nSplit() run-time-sized chunks of each head's cache in parallel,
 /// AttentionCombineOpNode merges them. Same semantics as AttentionOpNode
 /// (reads seqLen from runtimeParams[1], so cached command buffers stay valid).
+/// A workgroup serves up to kMaxGroup query heads that share a KV head, so
+/// GQA models read each K/V row once per group rather than once per head.
 class AttentionSplitOpNode : public OpNode {
 public:
-  static constexpr uint32_t kNumSplits = 8;
+  static constexpr uint32_t kMaxGroup = 4;
+  /// Workgroups to aim for: enough to fill a large GPU at any context
+  /// length (chunks of a short context are simply empty).
+  static constexpr uint32_t kTargetGroups = 256;
+  /// Upper bound on nSplit() (MAX_SPLIT in AttentionCombine.cu).
+  static constexpr uint32_t kMaxSplits = 64;
   AttentionSplitOpNode(TensorStore &store, const Tensor &q, const Tensor &kCache,
                        const Tensor &vCache, const Tensor &runtimeParams,
                        uint32_t nHeads, uint32_t nKvHeads, uint32_t headDim);
@@ -421,17 +428,21 @@ public:
   std::vector<uint8_t> pushConstants() const override;
   std::string displayName() const override { return "AttentionSplit"; }
   /// Chunks per head (the partials AttentionCombineOpNode merges).
-  uint32_t nSplit() const { return kNumSplits; }
+  uint32_t nSplit() const { return nSplit_; }
 
 private:
   DataType cacheDtype_;
   uint32_t nHeads_, nKvHeads_, headDim_, alignedKvDim_;
+  uint32_t group_ = 1, nSplit_ = 8;
 };
 
 class AttentionCombineOpNode : public OpNode {
 public:
-  AttentionCombineOpNode(TensorStore &store, const Tensor &partial,
-                         uint32_t nHeads, uint32_t headDim, uint32_t nSplit,
+  AttentionCombineOpNode(TensorStore &store,
+                         const Tensor &partial,
+                         uint32_t nHeads,
+                         uint32_t headDim,
+                         uint32_t nSplit,
                          const Tensor &preallocOutput = {});
   DataType outputDtype() const override { return DataType::Float32; }
   std::optional<std::vector<uint32_t>> shader() const override;

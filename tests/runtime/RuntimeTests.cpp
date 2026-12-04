@@ -6642,6 +6642,44 @@ TEST_F(AttentionTest, SplitK_MatchesCPU) {
   }
 }
 
+// Split-K decode attention across head groupings: no GQA (one head per
+// workgroup), a group of 3, groups of 8 (two workgroups of 4 per KV head),
+// and head sizes below the workgroup width. Float32 cache.
+TEST_F(AttentionTest, SplitK_GqaGeometries_MatchCPU) {
+  struct Geo {
+    uint32_t nHeads, nKvHeads, headDim;
+  };
+  for (const Geo g :
+       {Geo{8, 8, 64}, Geo{24, 8, 128}, Geo{32, 4, 128}, Geo{16, 2, 64}}) {
+    const uint32_t maxSeq = 3000;
+    const uint32_t dim = g.nHeads * g.headDim, kvDim = g.nKvHeads * g.headDim;
+    auto qData = generateTestData<float>(dim, 21);
+    auto kData = generateTestData<float>(maxSeq * kvDim, 22);
+    auto vData = generateTestData<float>(maxSeq * kvDim, 23);
+    auto q = runtime_->createTensor({dim}, DataType::Float32, qData.data());
+    auto k = runtime_->createTensor({maxSeq, kvDim}, DataType::Float32,
+                                    kData.data());
+    auto v = runtime_->createTensor({maxSeq, kvDim}, DataType::Float32,
+                                    vData.data());
+    for (uint32_t seqLen : {1u, 300u, 3000u}) {
+      uint32_t params[2] = {seqLen - 1, seqLen};
+      auto rp = runtime_->createTensor({2}, DataType::UInt32, params);
+      auto expected = cpuAttention(qData, kData, vData, seqLen, g.headDim,
+                                   g.nHeads, g.nKvHeads);
+      auto out = runtime_->ops().attentionSplitK(q, k, v, rp, g.nHeads,
+                                                 g.nKvHeads, g.headDim);
+      runtime_->flush();
+      std::vector<float> got(dim);
+      runtime_->copyFromTensor(out, got.data(), dim * sizeof(float));
+      for (uint32_t i = 0; i < dim; ++i) {
+        ASSERT_NEAR(got[i], expected[i], 2e-3f)
+            << "heads=" << g.nHeads << "/" << g.nKvHeads << " hd=" << g.headDim
+            << " seqLen=" << seqLen << " i=" << i;
+      }
+    }
+  }
+}
+
 // Batched (prefill) attention over a pre-filled cache at positions past 2048,
 // where the scalar kernel scores the keys in several 2048-key tiles. Identity
 // RoPE tables (cos 1, sin 0) keep Q as given so cpuAttention is the reference.

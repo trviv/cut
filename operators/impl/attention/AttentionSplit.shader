@@ -2,27 +2,30 @@
 
 %DTYPE_DEFINES_INPUT%
 
-// Split-K ("flash-decoding") decode attention, pass 1 of 2. Each head's cached
-// positions are cut into NSPLIT chunks sized at run time from seqLen, so the
-// replayed decode command buffer stays valid as the sequence grows; workgroup
-// (h, s) handles chunk s of head h and writes a partial result
-//   partial[(h * NSPLIT + s) * (headDim + 2)] = { max score m, sum exp(score - m),
-//                                                 sum exp(score - m) * V[0..headDim) }
-// which AttentionCombine merges. Same math as Attention, more parallelism:
-// nHeads * NSPLIT workgroups instead of nHeads. A chunk longer than MAX_CHUNK
-// is scored tile by tile with an online softmax, so any context length fits.
+// Split-K ("flash-decoding") decode attention, pass 1 of 2. Workgroup (g, s)
+// handles head group g — the `group` consecutive query heads h0..h0+group-1
+// that share one KV head (GQA) — over chunk s of the cached positions. Chunks
+// are sized at run time from seqLen, so the replayed decode command buffer
+// stays valid as the sequence grows. Each K/V row is read once per group
+// instead of once per query head. For each head of the group it writes
+//   partial[(h * nSplit + s) * (headDim + 2)] = { max score m,
+//       sum exp(score - m), sum exp(score - m) * V[0..headDim) }
+// which AttentionCombine merges. The chunk is scored in tiles of MAX_CHUNK
+// keys with an online softmax, so any context length fits.
 
 #define WG_SIZE 256
-#define NSPLIT 8
 #define MAX_CHUNK 256  // keys per scoring tile (a chunk may span several)
+#define MAX_GROUP 4
 #define MAX_WAVES 32
 
 struct PushConstants {
     uint nHeads;
     uint headDim;
     uint alignedKvDim;
-    uint nRep;
+    uint nRep;   // query heads per KV head
     float scale;
+    uint nSplit; // chunks per head
+    uint group;  // query heads per workgroup (<= MAX_GROUP, divides nRep)
 };
 [[vk::push_constant]] PushConstants pc;
 
@@ -37,95 +40,133 @@ struct PushConstants {
 [[vk::binding(3, 0)]] StructuredBuffer<uint> runtimeParams;
 [[vk::binding(4, 0)]] RWStructuredBuffer<float> partial;
 
-groupshared float sharedQ[WG_SIZE];
-groupshared float sharedScores[MAX_CHUNK];
-groupshared float red[MAX_WAVES];
+groupshared float sharedQ[MAX_GROUP * WG_SIZE];
+groupshared float sharedScores[MAX_GROUP * MAX_CHUNK];
+groupshared float tileMax[MAX_GROUP];
+groupshared float tileCorr[MAX_GROUP];
+groupshared float tileSum[MAX_GROUP];
 
 [numthreads(WG_SIZE, 1, 1)]
 void main(uint3 GTid : SV_GroupThreadID, uint3 Gid : SV_GroupID) {
     uint tid = GTid.x;
-    uint h = Gid.x / NSPLIT;
-    uint split = Gid.x % NSPLIT;
-    uint kvH = h / pc.nRep;
+    uint g = Gid.x / pc.nSplit;
+    uint split = Gid.x % pc.nSplit;
+    uint G = pc.group;
+    uint h0 = g * G;
+    uint kvH = h0 / pc.nRep;
     uint seqLen = runtimeParams[1];
-    uint chunk = (seqLen + NSPLIT - 1) / NSPLIT;
+    uint chunk = (seqLen + pc.nSplit - 1) / pc.nSplit;
     uint t0 = split * chunk;
     uint t1 = min(t0 + chunk, seqLen);
     uint n = t1 > t0 ? t1 - t0 : 0;
-    uint outBase = (h * NSPLIT + split) * (pc.headDim + 2);
 
-    if (tid < pc.headDim) {
-        sharedQ[tid] = query[h * pc.headDim + tid];
+    for (uint r0 = 0; r0 < G; ++r0) {
+        if (tid < pc.headDim) {
+            sharedQ[r0 * WG_SIZE + tid] = query[(h0 + r0) * pc.headDim + tid];
+        }
     }
     GroupMemoryBarrierWithGroupSync();
 
     uint lanes = WaveGetLaneCount();
     uint wave = tid / lanes;
     uint lane = WaveGetLaneIndex();
-    float m = -1e30;
-    float l = 0.0;
-    float acc = 0.0;
+
+    // Running softmax state per head; identical in every thread.
+    float m[MAX_GROUP];
+    float l[MAX_GROUP];
+    float acc[MAX_GROUP];
+    for (uint r1 = 0; r1 < MAX_GROUP; ++r1) {
+        m[r1] = -1e30;
+        l[r1] = 0.0;
+        acc[r1] = 0.0;
+    }
+
     for (uint base = 0; base < n; base += MAX_CHUNK) {
         uint tn = min((uint)MAX_CHUNK, n - base);
 
-        // Scores: one wave per key, lanes striding headDim (coalesced K rows).
+        // Scores: one wave per key, lanes striding headDim (coalesced K rows);
+        // each K element feeds the dot products of all heads in the group.
         for (uint i = wave; i < tn; i += WG_SIZE / lanes) {
             uint kBase = (t0 + base + i) * pc.alignedKvDim + kvH * pc.headDim;
-            float p = 0.0;
+            float p[MAX_GROUP];
+            for (uint r2 = 0; r2 < MAX_GROUP; ++r2) {
+                p[r2] = 0.0;
+            }
             for (uint d = lane; d < pc.headDim; d += lanes) {
-                p += sharedQ[d] * float(kCache[kBase + d]);
+                float k = float(kCache[kBase + d]);
+                for (uint r3 = 0; r3 < G; ++r3) {
+                    p[r3] += sharedQ[r3 * WG_SIZE + d] * k;
+                }
             }
-            float dotSum = WaveActiveSum(p);
+            for (uint r4 = 0; r4 < G; ++r4) {
+                float dotSum = WaveActiveSum(p[r4]);
+                if (WaveIsFirstLane()) {
+                    sharedScores[r4 * MAX_CHUNK + i] = dotSum * pc.scale;
+                }
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+
+        // Softmax statistics: wave r handles head r of the group, turning its
+        // scores into exp(score - new max) in place.
+        if (wave < G) {
+            uint r = wave;
+            float mt = -1e30;
+            for (uint i1 = lane; i1 < tn; i1 += lanes) {
+                mt = max(mt, sharedScores[r * MAX_CHUNK + i1]);
+            }
+            mt = WaveActiveMax(mt);
+            float mOld = -1e30;
+            for (uint q = 0; q < MAX_GROUP; ++q) {
+                if (q == r) mOld = m[q];
+            }
+            float mNew = max(mOld, mt);
+            float s = 0.0;
+            for (uint i2 = lane; i2 < tn; i2 += lanes) {
+                float e = exp(sharedScores[r * MAX_CHUNK + i2] - mNew);
+                sharedScores[r * MAX_CHUNK + i2] = e;
+                s += e;
+            }
+            s = WaveActiveSum(s);
             if (WaveIsFirstLane()) {
-                sharedScores[i] = dotSum * pc.scale;
+                tileMax[r] = mNew;
+                tileCorr[r] = exp(mOld - mNew);
+                tileSum[r] = s;
             }
         }
         GroupMemoryBarrierWithGroupSync();
 
-        // Tile max, merged into the running max.
-        float localMax = -1e30;
-        for (uint i1 = tid; i1 < tn; i1 += WG_SIZE) {
-            localMax = max(localMax, sharedScores[i1]);
+        for (uint r5 = 0; r5 < G; ++r5) {
+            float corr = tileCorr[r5];
+            l[r5] = l[r5] * corr + tileSum[r5];
+            m[r5] = tileMax[r5];
+            acc[r5] *= corr;
         }
-        float wm = WaveActiveMax(localMax);
-        if (WaveIsFirstLane()) red[wave] = wm;
-        GroupMemoryBarrierWithGroupSync();
-        float mNew = m;
-        for (uint w = 0; w < WG_SIZE / lanes; ++w) mNew = max(mNew, red[w]);
-        GroupMemoryBarrierWithGroupSync();
-        float corr = exp(m - mNew);
 
-        // exp(score - mNew) and its sum.
-        float localSum = 0.0;
-        for (uint i2 = tid; i2 < tn; i2 += WG_SIZE) {
-            float e = exp(sharedScores[i2] - mNew);
-            sharedScores[i2] = e;
-            localSum += e;
-        }
-        float ws = WaveActiveSum(localSum);
-        if (WaveIsFirstLane()) red[wave] = ws;
-        GroupMemoryBarrierWithGroupSync();
-        float ts = 0.0;
-        for (uint w2 = 0; w2 < WG_SIZE / lanes; ++w2) ts += red[w2];
-        l = l * corr + ts;
-        m = mNew;
-
-        // Unnormalized weighted V sum (one thread per head element; coalesced).
+        // Unnormalized weighted V sums: one thread per head element (coalesced
+        // V rows), each V element feeding every head of the group.
         if (tid < pc.headDim) {
-            acc *= corr;
             for (uint i3 = 0; i3 < tn; ++i3) {
-                acc += sharedScores[i3] *
-                       float(vCache[(t0 + base + i3) * pc.alignedKvDim + kvH * pc.headDim + tid]);
+                float v = float(vCache[(t0 + base + i3) * pc.alignedKvDim + kvH * pc.headDim + tid]);
+                for (uint r6 = 0; r6 < G; ++r6) {
+                    acc[r6] += sharedScores[r6 * MAX_CHUNK + i3] * v;
+                }
             }
         }
-        // The next tile overwrites sharedScores and red.
+        // The next tile overwrites sharedScores and the stats.
         GroupMemoryBarrierWithGroupSync();
     }
-    if (tid < pc.headDim) {
-        partial[outBase + 2 + tid] = acc;
-    }
-    if (tid == 0) {
-        partial[outBase] = m;
-        partial[outBase + 1] = l;
+
+    // An empty chunk (short context) writes only l = 0, which
+    // AttentionCombine skips.
+    for (uint r7 = 0; r7 < G; ++r7) {
+        uint outBase = ((h0 + r7) * pc.nSplit + split) * (pc.headDim + 2);
+        if (tid < pc.headDim && n > 0) {
+            partial[outBase + 2 + tid] = acc[r7];
+        }
+        if (tid == 0) {
+            partial[outBase] = m[r7];
+            partial[outBase + 1] = l[r7];
+        }
     }
 }
