@@ -3139,6 +3139,15 @@ void LlamaModel::setPenaltyFactors(
       penaltyTouched_.push_back(candidates[i]);
 }
 
+void LlamaModel::readLogits(std::vector<float> &out) {
+  const auto &t = runtime_->store(lastDevice_).getTensor(logitsOutput_);
+  if (t.getDtype() != cut::DataType::Float32)
+    throw std::runtime_error("readLogits: logits are not Float32");
+  out.resize(config_.vocab_size);
+  runtime_->copyFromTensor(logitsOutput_, out.data(),
+                           out.size() * sizeof(float), 0, 0, lastDevice_);
+}
+
 void LlamaModel::setStopTokensSuppressed(bool suppressed) {
   std::vector<std::pair<int, float>> entries;
   if (suppressed) {

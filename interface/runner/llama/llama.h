@@ -219,6 +219,11 @@ public:
   /// argmax token id. Streaming-friendly alternative to generate().
   int decodeStep(int token_id, int pos);
 
+  /// Copies the raw logits (before repetition penalty / stop suppression) of
+  /// the last decodeStep or prefill to @p out, resized to vocab_size. For
+  /// host-side sampling; decodeStep's return value stays the GPU argmax.
+  void readLogits(std::vector<float> &out);
+
   /// Suppress (or restore) EOS and registered stop tokens in the logits.
   /// Mirrors generate()'s early-token suppression for external decode loops
   /// (e.g. the server): call with true before the first tokens, false after.

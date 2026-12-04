@@ -7,6 +7,7 @@
  * Usage:
  *   gguf_server <model.gguf> [--port 8080] [--host 0.0.0.0]
  *               [--max-tokens 128] [--no-chat] [--no-think]
+ *               [--temperature 0.6] [--top-k 20] [--top-p 0.95] ...
  *
  * Besides its own endpoints it serves the OpenAI chat/completions API and the
  * Anthropic Messages API (POST /v1/messages, with tool use), so Claude Code
@@ -16,6 +17,7 @@
 #include "Runtime.h"
 #include "anthropic_api.h"
 #include "llama.h"
+#include "sampler.h"
 
 #include <httplib.h>
 #include <nlohmann/json.hpp>
@@ -33,9 +35,12 @@
 #include <iostream>
 #include <memory>
 #include <mutex>
+#include <random>
 #include <sstream>
 #include <string>
 #include <tuple>
+#include <type_traits>
+#include <unordered_set>
 #include <vector>
 
 using json = nlohmann::json;
@@ -56,6 +61,11 @@ struct ServerConfig {
   float defaultRepeatPenalty = 1.05f;
   bool noChat = false;
   bool thinking = true;  // /v1/messages: let the model reason first
+  /// Default sampling (requests may override). Ornith / Qwen3.x thinking
+  /// models loop under greedy decoding; these are Ornith's shipped settings.
+  gguf::SamplingParams sampling;
+  uint64_t seed = 0;            // 0 = random per request
+  int maxThinkingTokens = 8192; // /v1/messages: force </think> after this
   std::string devices;   // "vulkan:1,vulkan:2" etc.; "" = one default device
   uint32_t ctxSize = 0;  // 0 = model default
 };
@@ -73,6 +83,17 @@ static ServerConfig parseArgs(int argc, char *argv[]) {
         << "  --repeat-penalty F Default repeat penalty (default: 1.05)\n"
         << "  --no-chat          Disable ChatML wrapping\n"
         << "  --no-think         /v1/messages: skip the model's reasoning\n"
+        << "  --temperature F    Sampling temperature (default 0.6; 0 = "
+           "greedy)\n"
+        << "  --top-k N          Top-k (default 20; 0 = off)\n"
+        << "  --top-p F          Top-p (default 0.95)\n"
+        << "  --min-p F          Min-p (default 0)\n"
+        << "  --presence-penalty F  Penalty on tokens already generated in\n"
+        << "                     the response (default 0)\n"
+        << "  --seed N           Sampling seed (default: random)\n"
+        << "  --greedy           Same as --temperature 0\n"
+        << "  --max-thinking-tokens N  /v1/messages: end the reasoning block\n"
+        << "                     after N tokens (default 8192; 0 = never)\n"
         << "  --devices STR      Device list, e.g. \"vulkan:1,vulkan:2\""
            " or \"cuda:0,vulkan:2\"\n"
         << "  --ctx-size N       Context size (default: model default)\n";
@@ -95,6 +116,22 @@ static ServerConfig parseArgs(int argc, char *argv[]) {
       cfg.noChat = true;
     } else if (arg == "--no-think") {
       cfg.thinking = false;
+    } else if (arg == "--temperature" && i + 1 < argc) {
+      cfg.sampling.temperature = static_cast<float>(std::atof(argv[++i]));
+    } else if (arg == "--top-k" && i + 1 < argc) {
+      cfg.sampling.topK = std::atoi(argv[++i]);
+    } else if (arg == "--top-p" && i + 1 < argc) {
+      cfg.sampling.topP = static_cast<float>(std::atof(argv[++i]));
+    } else if (arg == "--min-p" && i + 1 < argc) {
+      cfg.sampling.minP = static_cast<float>(std::atof(argv[++i]));
+    } else if (arg == "--presence-penalty" && i + 1 < argc) {
+      cfg.sampling.presencePenalty = static_cast<float>(std::atof(argv[++i]));
+    } else if (arg == "--seed" && i + 1 < argc) {
+      cfg.seed = std::strtoull(argv[++i], nullptr, 10);
+    } else if (arg == "--greedy") {
+      cfg.sampling.temperature = 0.0f;
+    } else if (arg == "--max-thinking-tokens" && i + 1 < argc) {
+      cfg.maxThinkingTokens = std::atoi(argv[++i]);
     } else if (arg == "--devices" && i + 1 < argc) {
       cfg.devices = argv[++i];
     } else if (arg == "--ctx-size" && i + 1 < argc) {
@@ -187,7 +224,29 @@ struct GenParams {
   /// Stop tokens are suppressed until this many tokens exist; -1 = the
   /// prompt-length heuristic of LlamaModel::generate().
   int minNewTokens = -1;
+  gguf::SamplingParams sampling;
+  uint64_t seed = 0; // 0 = random
+  /// The prompt leaves a <think> block open: after thinkingBudget generated
+  /// tokens without "</think>", the block is closed by force (0 = never).
+  bool thinkingOpen = false;
+  int thinkingBudget = 0;
 };
+
+/// Applies OpenAI/Anthropic-style sampling fields of a request body on top of
+/// the server defaults.
+template <typename Json>
+static void readSampling(const Json &body, GenParams &params) {
+  auto num = [&](const char *key, auto &dst) {
+    if (body.contains(key) && body[key].is_number())
+      dst = body[key].template get<std::decay_t<decltype(dst)>>();
+  };
+  num("temperature", params.sampling.temperature);
+  num("top_k", params.sampling.topK);
+  num("top_p", params.sampling.topP);
+  num("min_p", params.sampling.minP);
+  num("presence_penalty", params.sampling.presencePenalty);
+  num("seed", params.seed);
+}
 
 /// What the model's KV cache and recurrent state currently hold: tokens fed
 /// so far and, when known, the text they encode. A request whose prompt
@@ -661,6 +720,23 @@ int main(int argc, char *argv[]) {
     std::string finishReason = "length";
     size_t emitted = 0;
 
+    // Token choice: the GPU argmax, or a host-side sample of the logits.
+    const bool hostSampling = !params.sampling.argmaxEquivalent();
+    gguf::Sampler sampler(params.sampling,
+                          params.seed ? params.seed : std::random_device{}());
+    std::vector<float> logits;
+    std::unordered_set<int> generated;
+    std::vector<int> stopIds = {model.eosTokenId()};
+    if (imEndId >= 0)
+      stopIds.push_back(imEndId);
+    const std::vector<int> noBan;
+    // Tokens forced in place of the model's choice (closing a runaway
+    // reasoning block).
+    std::vector<int> forced;
+    size_t forcedAt = 0;
+    bool thinkClosed = !params.thinkingOpen;
+    static const std::string kThinkEnd = "</think>";
+
     // Suppress EOS/stop tokens for the first few tokens (counteracts FP32
     // drift elevating the EOS logit on longer prompts — same heuristic as
     // LlamaModel::generate()).
@@ -670,6 +746,14 @@ int main(int argc, char *argv[]) {
             : std::max(1, static_cast<int>(params.promptTokens.size()) / 4);
     bool suppressing = minNewTokens > 0;
     model.setStopTokensSuppressed(suppressing);
+    auto choose = [&](int argmaxToken) {
+      if (forcedAt < forced.size())
+        return forced[forcedAt++];
+      if (!hostSampling)
+        return argmaxToken;
+      model.readLogits(logits);
+      return sampler.sample(logits, suppressing ? stopIds : noBan, generated);
+    };
 
     int next;
     if (perTokenPrefill) {
@@ -693,6 +777,7 @@ int main(int argc, char *argv[]) {
                                          start + count == prompt.size());
       }
     }
+    next = choose(next);
     size_t pos = params.promptTokens.size();
 
     while (true) {
@@ -701,11 +786,38 @@ int main(int argc, char *argv[]) {
         break;
       }
       gen.push_back(next);
+      generated.insert(next);
       if (suppressing && static_cast<int>(gen.size()) >= minNewTokens) {
         model.setStopTokensSuppressed(false);
         suppressing = false;
       }
-      full = model.detokenize(gen);
+      // Incremental detokenization: the text of the new token is what
+      // detokenizing it after its predecessor adds (re-detokenizing the
+      // whole response every step made long responses quadratic).
+      const size_t prevLen = full.size();
+      if (gen.size() == 1) {
+        full = model.detokenize(gen);
+      } else {
+        const std::string one = model.detokenize({gen[gen.size() - 2]});
+        const std::string two =
+            model.detokenize({gen[gen.size() - 2], gen.back()});
+        if (two.compare(0, one.size(), one) == 0)
+          full += two.substr(one.size());
+        else
+          full = model.detokenize(gen);
+      }
+
+      if (!thinkClosed) {
+        const size_t from =
+            prevLen > kThinkEnd.size() ? prevLen - kThinkEnd.size() : 0;
+        thinkClosed = full.find(kThinkEnd, from) != std::string::npos;
+        if (!thinkClosed && params.thinkingBudget > 0 && forced.empty() &&
+            static_cast<int>(gen.size()) >= params.thinkingBudget) {
+          forced = model.tokenize("\n</think>\n\n");
+          log("  Reasoning hit " + std::to_string(params.thinkingBudget) +
+              " tokens; closing it");
+        }
+      }
 
       bool hitStopString = false;
       for (const auto &s : params.stopStrings) {
@@ -730,7 +842,7 @@ int main(int argc, char *argv[]) {
       if (static_cast<int>(gen.size()) >= params.maxTokens) {
         break; // finishReason stays "length"
       }
-      next = model.decodeStep(next, static_cast<int>(pos));
+      next = choose(model.decodeStep(next, static_cast<int>(pos)));
       ++fed;
       ++pos;
     }
@@ -764,6 +876,9 @@ int main(int argc, char *argv[]) {
         body.value("max_tokens",
                    body.value("max_completion_tokens", cfg.defaultMaxTokens));
     params.stream = body.value("stream", false);
+    params.sampling = cfg.sampling;
+    params.seed = cfg.seed;
+    readSampling(body, params);
     if (body.contains("stop")) {
       if (body["stop"].is_string()) {
         params.stopStrings.push_back(body["stop"].get<std::string>());
@@ -999,6 +1114,20 @@ int main(int argc, char *argv[]) {
     params.maxTokens = body.value("max_tokens", cfg.defaultMaxTokens);
     params.minNewTokens = 1;
     params.stream = body.value("stream", false);
+    params.sampling = cfg.sampling;
+    params.seed = cfg.seed;
+    readSampling(body, params);
+    // Cap the reasoning block so a looping thought cannot eat the whole
+    // max_tokens (a client's explicit budget_tokens, if smaller, wins).
+    params.thinkingOpen = thinking;
+    params.thinkingBudget = cfg.maxThinkingTokens;
+    if (thinking && body.contains("thinking") && body["thinking"].is_object() &&
+        body["thinking"].contains("budget_tokens") &&
+        body["thinking"]["budget_tokens"].is_number_integer()) {
+      const int b = body["thinking"]["budget_tokens"].get<int>();
+      if (b > 0 && (params.thinkingBudget == 0 || b < params.thinkingBudget))
+        params.thinkingBudget = b;
+    }
     if (body.contains("stop_sequences") && body["stop_sequences"].is_array())
       for (const auto &st : body["stop_sequences"])
         if (st.is_string())
