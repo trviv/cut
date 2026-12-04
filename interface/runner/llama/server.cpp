@@ -170,6 +170,28 @@ struct GenParams {
   int maxTokens = 128;
   std::vector<std::string> stopStrings;
   bool stream = false;
+  /// Prompt text the tokens came from, when known: lets the next request
+  /// whose prompt extends this text reuse the model state (see KvState).
+  std::string promptText;
+  /// Stop tokens are suppressed until this many tokens exist; -1 = the
+  /// prompt-length heuristic of LlamaModel::generate().
+  int minNewTokens = -1;
+};
+
+/// What the model's KV cache and recurrent state currently hold: tokens fed
+/// so far and, when known, the text they encode. A request whose prompt
+/// extends them only prefills the new suffix. Hybrid (recurrent) models can
+/// only resume from the exact end; attention-only models from any common
+/// prefix, since later KV entries are simply overwritten.
+struct KvState {
+  std::vector<int> tokens;
+  std::string text;
+  bool textValid = false;
+  void clear() {
+    tokens.clear();
+    text.clear();
+    textValid = false;
+  }
 };
 
 static json errorJson(const std::string &msg) {
@@ -185,7 +207,7 @@ static void log(const std::string &msg) {
   char buf[20];
   std::strftime(buf, sizeof(buf), "%H:%M:%S", std::localtime(&t));
   std::cout << "[" << buf << "." << std::setfill('0') << std::setw(3)
-            << ms.count() << "] " << msg << "\n";
+            << ms.count() << "] " << msg << std::endl;
 }
 
 int main(int argc, char *argv[]) {
@@ -219,6 +241,7 @@ int main(int argc, char *argv[]) {
   }
 
   std::mutex modelMutex;
+  KvState kv; // guarded by modelMutex
 
   // Create server
   httplib::Server server;
@@ -254,6 +277,7 @@ int main(int argc, char *argv[]) {
                 log("POST /v1/reset");
                 std::lock_guard<std::mutex> lock(modelMutex);
                 model.resetCache();
+                kv.clear();
                 log("  KV cache reset");
                 json resp = {{"status", "ok"}, {"message", "KV cache reset"}};
                 res.set_content(resp.dump(), "application/json");
@@ -286,6 +310,7 @@ int main(int argc, char *argv[]) {
           "\" max_tokens=" + std::to_string(maxTokens));
 
       std::lock_guard<std::mutex> lock(modelMutex);
+      kv.clear();
 
       if (resetCache) {
         model.resetCache();
@@ -408,6 +433,7 @@ int main(int argc, char *argv[]) {
 
       std::lock_guard<std::mutex> lock(modelMutex);
       model.resetCache();
+      kv.clear();
 
       auto promptTokens = model.tokenize(tokenizerInput);
       size_t promptSize = promptTokens.size();
@@ -561,12 +587,40 @@ int main(int argc, char *argv[]) {
   // onDelta(textDelta) for each newly visible UTF-8-complete chunk.
   // Returns {finishReason, completionTokens, fullText}.
   auto runGeneration =
-      [&model, imEndId](const GenParams &params,
-                        const std::function<void(const std::string &)>
-                            &onDelta) -> std::tuple<std::string, size_t,
-                                                    std::string> {
-    model.resetCache();
+      [&model, &kv,
+       imEndId](const GenParams &params,
+                const std::function<void(const std::string &)> &onDelta)
+      -> std::tuple<std::string, size_t, std::string> {
+    // CUT_PREFILL=per_token: correctness fallback for model geometries where
+    // the batched prefill ops misbehave (routes through the decode path).
+    static const bool perTokenPrefill = [] {
+      const char *m = std::getenv("CUT_PREFILL");
+      return m && std::string(m) == "per_token";
+    }();
+    static const bool noReuse = std::getenv("CUT_NO_PROMPT_CACHE") != nullptr;
+
+    // Resume from the cached model state when the prompt extends it.
+    const std::vector<int> &prompt = params.promptTokens;
+    size_t reuse = 0;
+    if (!perTokenPrefill && !noReuse && !kv.tokens.empty()) {
+      size_t common = 0;
+      const size_t n = std::min(kv.tokens.size(), prompt.size());
+      while (common < n && kv.tokens[common] == prompt[common])
+        ++common;
+      if (common == kv.tokens.size() && common < prompt.size())
+        reuse = common;
+      else if (!model.config().hybrid)
+        reuse = std::min(common, prompt.size() - 1);
+    }
+    kv.clear(); // the state is undefined until this generation completes
+    if (reuse == 0)
+      model.resetCache();
+    if (reuse > 0)
+      log("  Reusing " + std::to_string(reuse) + " cached prompt tokens, " +
+          "prefilling " + std::to_string(prompt.size() - reuse));
+
     std::vector<int> gen;
+    size_t fed = 0; // generated tokens fed back through decodeStep
     std::string full;
     std::string finishReason = "length";
     size_t emitted = 0;
@@ -575,21 +629,33 @@ int main(int argc, char *argv[]) {
     // drift elevating the EOS logit on longer prompts — same heuristic as
     // LlamaModel::generate()).
     const int minNewTokens =
-        std::max(1, static_cast<int>(params.promptTokens.size()) / 4);
-    bool suppressing = true;
-    model.setStopTokensSuppressed(true);
+        params.minNewTokens >= 0
+            ? params.minNewTokens
+            : std::max(1, static_cast<int>(params.promptTokens.size()) / 4);
+    bool suppressing = minNewTokens > 0;
+    model.setStopTokensSuppressed(suppressing);
 
-    // CUT_PREFILL=per_token: correctness fallback for model geometries where
-    // the batched prefill ops misbehave (routes through the decode path).
-    static const bool perTokenPrefill = [] {
-      const char *m = std::getenv("CUT_PREFILL");
-      return m && std::string(m) == "per_token";
-    }();
     int next;
     if (perTokenPrefill) {
-      next = model.prefill(params.promptTokens);
+      next = model.prefill(prompt);
+    } else if (reuse == 0) {
+      next = model.prefillBatched(prompt);
     } else {
-      next = model.prefillBatched(params.promptTokens);
+      // Same chunking as prefillBatched, starting at the first new token.
+      static const uint32_t kChunk = [] {
+        const char *env = std::getenv("CUT_PREFILL_CHUNK");
+        const uint32_t c =
+            env ? static_cast<uint32_t>(std::strtoul(env, nullptr, 10)) : 2048u;
+        return c == 0 ? UINT32_MAX : c;
+      }();
+      next = -1;
+      for (size_t start = reuse; start < prompt.size(); start += kChunk) {
+        const size_t count = std::min<size_t>(kChunk, prompt.size() - start);
+        std::vector<int> chunk(prompt.begin() + start,
+                               prompt.begin() + start + count);
+        next = model.prefillBatchedChunk(chunk, static_cast<uint32_t>(start),
+                                         start + count == prompt.size());
+      }
     }
     size_t pos = params.promptTokens.size();
 
@@ -629,6 +695,7 @@ int main(int argc, char *argv[]) {
         break; // finishReason stays "length"
       }
       next = model.decodeStep(next, static_cast<int>(pos));
+      ++fed;
       ++pos;
     }
     // Flush any bytes held back for UTF-8 completeness.
@@ -639,6 +706,14 @@ int main(int argc, char *argv[]) {
       model.setStopTokensSuppressed(false); // leave factors clean
     }
     model.releaseTransientBuffers();
+
+    kv.tokens = prompt;
+    kv.tokens.insert(kv.tokens.end(), gen.begin(), gen.begin() + fed);
+    kv.textValid = !params.promptText.empty();
+    if (kv.textValid)
+      kv.text =
+          params.promptText +
+          model.detokenize(std::vector<int>(gen.begin(), gen.begin() + fed));
     return {finishReason, gen.size(), full};
   };
 
