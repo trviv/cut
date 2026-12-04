@@ -79,6 +79,13 @@ std::string generationPrefix(bool thinking);
 ParsedOutput
 parseOutput(const std::string &generated, bool thinking, const ojson &tools);
 
+/// True when @p calls (non-empty) are the same tools with the same inputs as
+/// those of each of the last @p turns assistant turns in the request: the
+/// model is stuck repeating one action.
+bool repeatsRecentToolCalls(const ojson &body,
+                            const std::vector<ToolCall> &calls,
+                            int turns);
+
 /// Incremental splitter for streaming. feed() takes the full text generated
 /// so far and reports newly final thinking / text through the callbacks;
 /// anything that may still be the start of a tag is held back. Tool calls are

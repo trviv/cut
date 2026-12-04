@@ -1147,6 +1147,28 @@ int main(int argc, char *argv[]) {
     return true;
   };
 
+  // Loop guard: a third identical tool call in a row (same tools, same
+  // inputs, nothing else in between) is dropped and the turn ends with a
+  // note instead, so a stuck model cannot fill the context with repeats.
+  // Returns the note to add as text, or "" when the calls go through.
+  auto breakToolLoop = [](const anthropic::ojson &body,
+                          anthropic::ParsedOutput &out) -> std::string {
+    if (!anthropic::repeatsRecentToolCalls(body, out.toolCalls, 2))
+      return "";
+    const auto &c = out.toolCalls.front();
+    std::string input = c.input.dump();
+    if (input.size() > 200)
+      input = input.substr(0, 200) + "...";
+    log("  Loop guard: dropped a third identical " + c.name + " call");
+    const std::string note =
+        "[gguf_server stopped a loop: the model issued the same tool call "
+        "three times in a row (" +
+        c.name + " " + input +
+        "). Rephrase the request or give a more specific next step.]";
+    out.toolCalls.clear();
+    return note;
+  };
+
   auto stopReason = [](const anthropic::ParsedOutput &out,
                        const std::string &finishReason) -> std::string {
     if (!out.toolCalls.empty())
@@ -1206,8 +1228,12 @@ int main(int argc, char *argv[]) {
         if (serverDebug())
           log("  Raw output:\n" + text);
         auto out = anthropic::parseOutput(text, thinking, (*body)["tools"]);
-        rawTurns.put(anthropic::assistantKey(out),
-                     anthropic::generationPrefix(thinking) + text);
+        const std::string loopNote = breakToolLoop(*body, out);
+        if (loopNote.empty())
+          rawTurns.put(anthropic::assistantKey(out),
+                       anthropic::generationPrefix(thinking) + text);
+        else
+          out.text += (out.text.empty() ? "" : "\n\n") + loopNote;
         json content = json::array();
         if (!out.thinking.empty())
           content.push_back({{"type", "thinking"},
@@ -1259,8 +1285,8 @@ int main(int argc, char *argv[]) {
       res.set_header("Cache-Control", "no-cache");
       res.set_chunked_content_provider(
           "text/event-stream",
-          [st, &runGeneration, &rawTurns,
-           stopReason](size_t, httplib::DataSink &sink) -> bool {
+          [st, &runGeneration, &rawTurns, stopReason,
+           breakToolLoop](size_t, httplib::DataSink &sink) -> bool {
             auto send = [&](const char *event, const json &data) {
               const std::string chunk = std::string("event: ") + event +
                                         "\ndata: " + data.dump() + "\n\n";
@@ -1340,6 +1366,13 @@ int main(int argc, char *argv[]) {
               auto out = streamer.finish(full, (*st->body)["tools"]);
               out.thinking = thinkingText;
               out.text = text;
+              const std::string loopNote = breakToolLoop(*st->body, out);
+              if (!loopNote.empty()) {
+                const std::string note =
+                    (text.empty() ? "" : "\n\n") + loopNote;
+                emitDelta("text", note);
+                out.text += note;
+              }
               closeBlock();
               for (const auto &c : out.toolCalls) {
                 ++index;
@@ -1359,8 +1392,9 @@ int main(int argc, char *argv[]) {
                 send("content_block_stop",
                      {{"type", "content_block_stop"}, {"index", index}});
               }
-              rawTurns.put(anthropic::assistantKey(out),
-                           anthropic::generationPrefix(st->thinking) + full);
+              if (loopNote.empty())
+                rawTurns.put(anthropic::assistantKey(out),
+                             anthropic::generationPrefix(st->thinking) + full);
               send("message_delta",
                    {{"type", "message_delta"},
                     {"delta",

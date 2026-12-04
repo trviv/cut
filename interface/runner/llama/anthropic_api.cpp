@@ -448,6 +448,37 @@ renderPrompt(const ojson &body, bool thinking, const RawTurnCache &rawTurns) {
   return out;
 }
 
+bool repeatsRecentToolCalls(const ojson &body,
+                            const std::vector<ToolCall> &calls,
+                            int turns) {
+  if (calls.empty() || turns <= 0 || !body.contains("messages"))
+    return false;
+  // Compared as nlohmann::json (sorted keys): the client may echo inputs
+  // with a different key order.
+  using njson = nlohmann::json;
+  njson mine = njson::array();
+  for (const auto &c : calls)
+    mine.push_back({{"name", c.name}, {"input", njson::parse(c.input.dump())}});
+  int matched = 0;
+  const auto &msgs = body["messages"];
+  for (auto it = msgs.rbegin(); it != msgs.rend() && matched < turns; ++it) {
+    if (it->value("role", "") != "assistant")
+      continue;
+    njson theirs = njson::array();
+    if (it->contains("content") && (*it)["content"].is_array())
+      for (const auto &b : (*it)["content"])
+        if (b.value("type", "") == "tool_use")
+          theirs.push_back(
+              {{"name", b.value("name", "")},
+               {"input", b.contains("input") ? njson::parse(b["input"].dump())
+                                             : njson::object()}});
+    if (theirs != mine)
+      return false;
+    ++matched;
+  }
+  return matched == turns;
+}
+
 OutputStreamer::OutputStreamer(bool thinking, Emit onThinking, Emit onText)
     : state_(thinking ? State::Thinking : State::Text),
       onThinking_(std::move(onThinking)), onText_(std::move(onText)) {}
