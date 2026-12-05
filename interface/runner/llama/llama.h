@@ -54,7 +54,14 @@ struct LlamaConfig {
   uint32_t ssm_head_dim = 0;   // ssm.state_size (q/k/v head size)
   uint32_t ssm_conv_dim() const { return (2 * ssm_n_k_heads + ssm_n_v_heads) * ssm_head_dim; }
   uint32_t ssm_value_dim() const { return ssm_n_v_heads * ssm_head_dim; }
+
+  // Qwen4 MoE (GGUF arch "qwen4exp"): hybrid mixers as above (with a sigmoid
+  // GDN output gate) plus hyper-connections, PLE embeddings and a routed MoE.
+  // Its own load / forward paths live in qwen4.cpp (state: Qwen4State).
+  bool qwen4 = false;
 };
+
+struct Qwen4State;
 
 /// Weight handle that supports both plain and quantized storage.
 struct WeightHandle {
@@ -194,8 +201,8 @@ struct GenerationResult {
 /// LLaMA model that loads from GGUF and runs inference using CUT operators.
 class LlamaModel {
 public:
-  LlamaModel() = default;
-  ~LlamaModel() = default;
+  LlamaModel();
+  ~LlamaModel();
 
   // Non-copyable
   LlamaModel(const LlamaModel &) = delete;
@@ -298,6 +305,57 @@ private:
   /// Drops the recorded decode command buffers so the next decodeStep
   /// re-records them.
   void invalidateDecodeGraphs();
+
+  // ---- qwen4exp (qwen4.cpp) ----
+  std::unique_ptr<Qwen4State> q4_;
+  /// Loads every qwen4exp weight and allocates its state (called by load()
+  /// once the config and tokenizer are read).
+  void loadQwen4(const GGUFReader &reader);
+  /// The layer stack + final mixer + LM head over T tokens whose embeddings
+  /// are `embed` [T, dim] and PLE embeddings `pleEmb` [T, dim]. Returns the
+  /// logits of the last token. decode: T == 1, positions from the runtime
+  /// params buffer (recordable once); else positions from posBuf.
+  cut::ComputeHandle qwen4Forward(uint32_t T, const cut::ComputeHandle &embed,
+                                  const cut::ComputeHandle &pleEmb,
+                                  const cut::ComputeHandle &posBuf,
+                                  bool decode);
+  /// Token mixer of layer l (Gated DeltaNet or gated attention + output
+  /// projection) over x [T, dim]; returns [T, dim].
+  cut::ComputeHandle qwen4Mixer(uint32_t l, const cut::ComputeHandle &x,
+                                uint32_t T, const cut::ComputeHandle &posBuf,
+                                bool decode);
+  /// QSA gated attention of layer l: from the fused [q | gate | k | v]
+  /// projection (and the mixer input x for the indexer) to the gated
+  /// attention output [T, n_heads * head_dim] (before the output projection).
+  struct QuantizedActs;
+  cut::ComputeHandle qwen4Attention(uint32_t l, const cut::ComputeHandle &x,
+                                    QuantizedActs &xq,
+                                    const cut::ComputeHandle &fused, uint32_t T,
+                                    const cut::ComputeHandle &posBuf,
+                                    bool decode);
+  /// Routed + shared-expert MoE FFN of layer l over x [T, dim].
+  cut::ComputeHandle qwen4Moe(uint32_t l, const cut::ComputeHandle &x,
+                              uint32_t T);
+  /// Hyper-connection mixer tail: from xn [T, hc*dim] (normed streams) the
+  /// low-rank projection (lo | inject, returned in `li`) and the stream mix
+  /// [T, dim].
+  cut::ComputeHandle qwen4HcMix(const cut::ComputeHandle &xn,
+                                const WeightHandle &down,
+                                const WeightHandle &up, uint32_t T,
+                                cut::ComputeHandle &li);
+  int prefillQwen4Chunk(const std::vector<int> &tokens, uint32_t posOffset,
+                        bool lastChunk);
+  cut::ComputeHandle forwardQwen4(int token_id, int pos);
+  /// Zeroes the recurrent / PLE state and the token history in place (the
+  /// recorded decode command buffer stays valid).
+  void resetQwen4State();
+  /// PLE embeddings [n, dim] of `tokens` appended to q4_->history (the
+  /// n-gram context reads the tokens before them).
+  void qwen4PleRows(const std::vector<int> &tokens, std::vector<float> &out);
+  /// Upload a Q4_K / Q6_K tensor as Q4_NK / Q6_NK (scaled by `scale` when not
+  /// 1, exactly for powers of two), else as Q8_0 / plain.
+  WeightHandle uploadNK(const GGUFReader &reader, const std::string &name,
+                        size_t deviceId);
 
   LlamaConfig config_;
   cut::Runtime *runtime_ = nullptr;

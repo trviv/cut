@@ -3,11 +3,13 @@
 
 set(LLAMA_RUNNER_SOURCES
     llama.cpp
+    qwen4.cpp
     model_report.cpp
 )
 
 set(LLAMA_RUNNER_HEADERS
     llama.h
+    qwen4.h
     model_report.h
 )
 

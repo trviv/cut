@@ -1,4 +1,5 @@
 #include "llama.h"
+#include "qwen4.h"
 #include "OpNode.h"
 #include "Operations.h"
 #include "Runtime.h"
@@ -26,14 +27,14 @@ namespace gguf {
 // collected by Runtime::lastDispatchTimings() and prints them grouped by
 // dispatch label. Profiling also disables CUDA graph replay, so absolute
 // wall-clock shifts — read the table for relative op cost, not throughput.
-static bool dispatchProfileEnabled() {
+bool dispatchProfileEnabled() {
   static const bool on = std::getenv("CUT_DISPATCH_PROFILE") != nullptr;
   return on;
 }
 
 // Prints "total  count  avg  share  label" rows sorted by total GPU time
 // descending, for every device that recorded timings since the last flush.
-static void dumpDispatchProfile(cut::Runtime &rt, const char *tag) {
+void dumpDispatchProfile(cut::Runtime &rt, const char *tag) {
   for (size_t d = 0; d < rt.deviceCount(); ++d) {
     auto timings = rt.lastDispatchTimings(d);
     if (timings.empty())
@@ -296,6 +297,9 @@ void autoPlaceModel(cut::Runtime &runtime, const std::string &modelPath) {
 // Helpers
 // ============================================================================
 
+LlamaModel::LlamaModel() = default;
+LlamaModel::~LlamaModel() = default;
+
 cut::Operations &LlamaModel::opsAt(size_t deviceId) const {
   return runtime_->ops(deviceId);
 }
@@ -452,7 +456,7 @@ cut::ComputeHandle LlamaModel::uploadMatrix(const float *data,
 // 127 * 2^-14 = 0.00775 would get a zero scale and silently zero all 32 of its
 // weights. Models with small weight magnitudes (Mistral-7B-v0.3, rms ~0.0014)
 // lose enough blocks that way to produce garbage output.
-static uint16_t f32ToF16(float v) {
+uint16_t f32ToF16(float v) {
   uint32_t u;
   std::memcpy(&u, &v, sizeof(u));
   uint32_t sign = (u >> 16) & 0x8000u;
@@ -519,7 +523,7 @@ static void quantizeRowsQ8_0(const std::vector<float> &f32,
 // than flushing them (see f32ToF16 above for why that matters for block
 // scales) and maps inf/NaN through. Used for the fp16 super-block scales read
 // straight out of GGUF K-quant blocks.
-static float f16ToF32(uint16_t h) {
+float f16ToF32(uint16_t h) {
   uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
   uint32_t exp = (h >> 10) & 0x1Fu;
   uint32_t man = h & 0x03FFu;
@@ -634,7 +638,7 @@ static bool requantizeQ4KToAffine(const std::vector<uint8_t> &raw,
 // and q[j + 16] (high). scaleMin [N, 2*K/32]: the block's 6-bit (sc, m) as
 // bytes. superDm [N, 2*K/256]: the fp16 (d, dmin) of each 256-weight super
 // block. w = q * (d * sc) - dmin * m — Q4_K's own 4.625 bits per weight.
-static bool requantizeQ4KToNK(const std::vector<uint8_t> &raw, uint32_t N,
+bool requantizeQ4KToNK(const std::vector<uint8_t> &raw, uint32_t N,
                               uint32_t K, std::vector<uint8_t> &values,
                               std::vector<uint8_t> &scaleMin,
                               std::vector<uint16_t> &superDm) {
@@ -678,7 +682,7 @@ static bool requantizeQ4KToNK(const std::vector<uint8_t> &raw, uint32_t N,
 // byte j = q[j] & 15 | (q[j + 16] & 15) << 4) and hi (8 bytes, byte j =
 // sum_i (q[j + 8i] >> 4) << 2i); the int8 scale of each 16 weights and the
 // fp16 d of each 256 are copied as they are. w = d * sc * (q - 32).
-static bool requantizeQ6KToNK(const std::vector<uint8_t> &raw, uint32_t N,
+bool requantizeQ6KToNK(const std::vector<uint8_t> &raw, uint32_t N,
                               uint32_t K, std::vector<uint8_t> &lo,
                               std::vector<uint8_t> &hi, std::vector<uint8_t> &sc,
                               std::vector<uint16_t> &d) {
@@ -1300,9 +1304,10 @@ void LlamaModel::loadHybridMixer(const GGUFReader &reader, uint32_t i) {
   auto &layer = layers_[i];
   const size_t dev = layerDevice_[i];
 
-  layer.ffn_norm =
-      uploadVector(reader.read_tensor_f32(blk + "post_attention_norm.weight"),
-                   dev);
+  // qwen4exp has no per-layer norms: its hyper-connection mixers replace them.
+  if (!config_.qwen4)
+    layer.ffn_norm = uploadVector(
+        reader.read_tensor_f32(blk + "post_attention_norm.weight"), dev);
 
   auto rows = [&](const std::string &name) {
     return static_cast<uint32_t>(reader.get_tensor_info(name).dimensions[1]);
@@ -1311,7 +1316,9 @@ void LlamaModel::loadHybridMixer(const GGUFReader &reader, uint32_t i) {
     return static_cast<uint32_t>(reader.get_tensor_info(name).dimensions[0]);
   };
 
-  layer.recurrent = (i + 1) % config_.full_attn_interval != 0;
+  layer.recurrent = config_.qwen4
+                        ? !reader.has_tensor(blk + "attn_q.weight")
+                        : (i + 1) % config_.full_attn_interval != 0;
   if (!layer.recurrent) {
     // Gated full attention. attn_q interleaves [q_h | gate_h] per head; lay
     // the rows out as [q | gate], with q's rotary dims permuted (see
@@ -1357,20 +1364,30 @@ void LlamaModel::loadHybridMixer(const GGUFReader &reader, uint32_t i) {
   }
 
   // Gated DeltaNet. Fuse the four input projections that read the normed
-  // hidden state: [conv qkv | z (attn_gate) | beta | alpha].
+  // hidden state: [conv qkv | z (attn_gate) | beta | alpha]. qwen4exp files
+  // store them pre-merged as [qkv | z] and [beta | alpha].
   const uint32_t convDim = config_.ssm_conv_dim();
   const uint32_t valueDim = config_.ssm_value_dim();
   const uint32_t nV = config_.ssm_n_v_heads;
-  if (rows(blk + "attn_qkv.weight") != convDim ||
-      rows(blk + "attn_gate.weight") != valueDim ||
-      rows(blk + "ssm_beta.weight") != nV ||
-      rows(blk + "ssm_alpha.weight") != nV) {
-    throw std::runtime_error("qwen35: unexpected Gated DeltaNet projection "
-                             "shapes in layer " + std::to_string(i));
+  std::vector<std::string> inNames;
+  if (reader.has_tensor(blk + "attn_qkv_gate.weight")) {
+    if (rows(blk + "attn_qkv_gate.weight") != convDim + valueDim ||
+        rows(blk + "ssm_beta_alpha.weight") != 2 * nV) {
+      throw std::runtime_error("qwen4exp: unexpected Gated DeltaNet projection "
+                               "shapes in layer " + std::to_string(i));
+    }
+    inNames = {blk + "attn_qkv_gate.weight", blk + "ssm_beta_alpha.weight"};
+  } else {
+    if (rows(blk + "attn_qkv.weight") != convDim ||
+        rows(blk + "attn_gate.weight") != valueDim ||
+        rows(blk + "ssm_beta.weight") != nV ||
+        rows(blk + "ssm_alpha.weight") != nV) {
+      throw std::runtime_error("qwen35: unexpected Gated DeltaNet projection "
+                               "shapes in layer " + std::to_string(i));
+    }
+    inNames = {blk + "attn_qkv.weight", blk + "attn_gate.weight",
+               blk + "ssm_beta.weight", blk + "ssm_alpha.weight"};
   }
-  const std::vector<std::string> inNames = {
-      blk + "attn_qkv.weight", blk + "attn_gate.weight",
-      blk + "ssm_beta.weight", blk + "ssm_alpha.weight"};
   layer.wqkvSegs = uploadFusedNative(reader, inNames, dev);
   if (layer.wqkvSegs.empty())
     layer.wqkv = uploadFusedHybrid(reader, inNames, dev);
@@ -1399,6 +1416,10 @@ void LlamaModel::resetRecurrentState() {
   rec_states_.resize(config_.n_layers);
   if (!config_.hybrid)
     return;
+  if (config_.qwen4 && !rec_states_.empty() && rec_states_[0].ssm) {
+    resetQwen4State();
+    return;
+  }
   const uint32_t convDim = config_.ssm_conv_dim();
   const uint32_t nV = config_.ssm_n_v_heads, hd = config_.ssm_head_dim;
   static std::vector<float> zeros;
@@ -1484,8 +1505,10 @@ void LlamaModel::load(const std::string &gguf_path,
   config_.n_rep = config_.n_heads / config_.n_kv_heads;
   config_.rope_dim = config_.head_dim;
 
-  // Hybrid Gated DeltaNet + gated attention (Qwen3.5 family, e.g. Ornith).
-  if (arch == "qwen35") {
+  // Hybrid Gated DeltaNet + gated attention (Qwen3.5 family, e.g. Ornith),
+  // and Qwen4 MoE (qwen4exp), which shares the mixers.
+  if (arch == "qwen35" || arch == "qwen4exp") {
+    config_.qwen4 = arch == "qwen4exp";
     config_.hybrid = true;
     config_.rope_dim =
         meta.get_as<uint32_t>(prefix + "rope.dimension_count", config_.head_dim);
@@ -1505,6 +1528,11 @@ void LlamaModel::load(const std::string &gguf_path,
     if (nextn > 0 && nextn < config_.n_layers) {
       std::cout << "Skipping " << nextn << " MTP (nextn) layer(s)\n";
       config_.n_layers -= nextn;
+    }
+    if (config_.qwen4 && meta.has(prefix + "attention.recurrent_layers")) {
+      // Linear-attention layers are listed explicitly; the interval below
+      // only feeds the qwen35 shape check.
+      config_.full_attn_interval = std::max(1u, config_.full_attn_interval);
     }
     if (config_.ssm_head_dim != 128 || convKernel != 4 ||
         config_.ssm_n_k_heads == 0 ||
@@ -1605,6 +1633,19 @@ void LlamaModel::load(const std::string &gguf_path,
   std::cout << "Tokenizer: model=" << tokenizerModel_
             << " vocab=" << vocab_.size() << " merges=" << merges_.size()
             << " bos=" << bos_token_id_ << " eos=" << eos_token_id_ << "\n";
+
+  if (config_.qwen4) {
+    loadQwen4(reader);
+    auto loadEnd = std::chrono::high_resolution_clock::now();
+    std::cout << "Model loaded in "
+              << std::chrono::duration<double, std::milli>(loadEnd - loadStart)
+                     .count()
+              << " ms. GPU memory: "
+              << runtime_->activeBufferMemoryBytes(firstDevice_) /
+                     (1024.0 * 1024.0)
+              << " MB\n";
+    return;
+  }
 
   // Load layers
   auto layersStart = std::chrono::high_resolution_clock::now();
@@ -3015,6 +3056,8 @@ LlamaModel::prefillHybridMixer(uint32_t layerIdx,
 // ============================================================================
 
 cut::ComputeHandle LlamaModel::forward(int token_id, int pos) {
+  if (config_.qwen4)
+    return forwardQwen4(token_id, pos);
   uint32_t upos = static_cast<uint32_t>(pos);
 
   // Update runtime params {pos, seqLen} on every device that runs layers
@@ -3303,6 +3346,8 @@ int LlamaModel::prefillBatched(const std::vector<int> &tokens) {
 int LlamaModel::prefillBatchedChunk(const std::vector<int> &tokens,
                                     uint32_t posOffset,
                                     bool lastChunk) {
+  if (config_.qwen4)
+    return prefillQwen4Chunk(tokens, posOffset, lastChunk);
   uint32_t N = static_cast<uint32_t>(tokens.size());
   uint32_t dim = config_.dim;
   uint32_t qdim = config_.n_heads * config_.head_dim;
@@ -4422,6 +4467,10 @@ void LlamaModel::invalidateDecodeGraphs() {
 }
 
 void LlamaModel::resetCache() {
+  if (config_.qwen4) {
+    resetQwen4State();
+    return;
+  }
   resetRecurrentState();
   for (uint32_t l = 0; l < config_.n_layers; ++l) {
     if (layers_[l].recurrent)
