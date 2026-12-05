@@ -170,6 +170,7 @@ set(LIB_HEADERS
     operators/impl/maxpool2d/MaxPool2DOp.h
     operators/impl/rope/RoPEOp.h
     operators/impl/attention/AttentionOp.h
+    operators/impl/qwen4/Qwen4Op.h
     operators/impl/memory/MemoryOp.h
     operators/impl/reduce/ReduceOp.h
     operators/impl/rmsnorm/RMSNormOp.h
@@ -222,6 +223,7 @@ set(LIB_SOURCES
     operators/impl/rope/RoPEOp.cpp
     operators/impl/attention/AttentionOp.cpp
     operators/impl/qgemm/QGemmOp.cpp
+    operators/impl/qwen4/Qwen4Op.cpp
     operators/impl/memory/MemoryOp.cpp
     operators/impl/reduce/ReduceOp.cpp
     operators/impl/rmsnorm/RMSNormOp.cpp

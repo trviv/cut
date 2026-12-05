@@ -373,6 +373,8 @@ const char *operatorName(OperatorEnum op) {
     return "Attention";
   case LinearAttention:
     return "LinearAttention";
+  case Qwen4Ops:
+    return "Qwen4Ops";
 
   // Quantized matmul
   case MatMulQ8:

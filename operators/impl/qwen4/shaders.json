@@ -1,0 +1,226 @@
+{
+  "type": "variants",
+  "cpp_prefix": "",
+  "variants": [
+    {
+      "name": "Qw4HcNorm",
+      "description": "qwen4exp hyper-connection residual update (block output scaled by 2*sigmoid(inject)) + grouped per-stream RMSNorm",
+      "dtype_slots": {
+        "combos": [
+          {
+            "input": "Float32",
+            "output": "Float32"
+          }
+        ]
+      }
+    },
+    {
+      "name": "Qw4HcPre",
+      "description": "qwen4exp hyper-connection stream mix: sum over streams of xn * sigmoid(gate)",
+      "dtype_slots": {
+        "combos": [
+          {
+            "input": "Float32",
+            "output": "Float32"
+          }
+        ]
+      }
+    },
+    {
+      "name": "Qw4SiluCols",
+      "description": "SiLU of the first n columns of a strided matrix",
+      "dtype_slots": {
+        "combos": [
+          {
+            "input": "Float32",
+            "output": "Float32"
+          }
+        ]
+      }
+    },
+    {
+      "name": "Qw4PleGate",
+      "description": "qwen4exp PLE n-gram embedding gate: grouped-norm key/query dot, signed-sqrt sigmoid gate, gated value + its grouped norm",
+      "dtype_slots": {
+        "combos": [
+          {
+            "input": "Float32",
+            "output": "Float32"
+          }
+        ]
+      }
+    },
+    {
+      "name": "Qw4PleConv",
+      "description": "qwen4exp PLE dilated depthwise causal conv over a history + SiLU + residual add",
+      "dtype_slots": {
+        "combos": [
+          {
+            "input": "Float32",
+            "output": "Float32"
+          }
+        ]
+      }
+    },
+    {
+      "name": "Qw4ConvHist",
+      "description": "Roll an H-row conv history forward by T new rows",
+      "dtype_slots": {
+        "combos": [
+          {
+            "input": "Float32",
+            "output": "Float32"
+          }
+        ]
+      }
+    },
+    {
+      "name": "Qw4MoeRoute",
+      "description": "MoE router: softmax top-k with renormalized weights plus an optional sigmoid-gated shared-expert slot",
+      "dtype_slots": {
+        "combos": [
+          {
+            "input": "Float32",
+            "output": "Float32"
+          }
+        ]
+      }
+    },
+    {
+      "name": "Qw4MoeSort",
+      "description": "Group routed MoE entries by expert: padded segments, M tiles, sorted row of each entry and token of each row",
+      "dtype_slots": {
+        "combos": [
+          {
+            "input": "Float32",
+            "output": "Float32"
+          }
+        ]
+      }
+    },
+    {
+      "name": "Qw4MoeGatherQ8",
+      "description": "Gather Q8QuantizeRows rows (values + block-major scales) into expert-sorted order",
+      "dtype_slots": {
+        "combos": [
+          {
+            "input": "Float32",
+            "output": "Float32"
+          }
+        ]
+      }
+    },
+    {
+      "name": "Qw4MoeCombine",
+      "description": "Weighted sum of routed expert output rows per token",
+      "dtype_slots": {
+        "combos": [
+          {
+            "input": "Float32",
+            "output": "Float32"
+          }
+        ]
+      }
+    },
+    {
+      "name": "Qw4MoeGemvQ4",
+      "description": "Expert-indexed decode GEMV over stacked Q4NK expert weights with int8 activations, fused silu/add/mul epilogue",
+      "dtype_slots": {
+        "combos": [
+          {
+            "input": "Float32",
+            "output": "Float32"
+          }
+        ]
+      }
+    },
+    {
+      "name": "Qw4MoeGemvQ6",
+      "description": "Expert-indexed decode GEMV over stacked Q6NK expert weights with int8 activations, fused silu/add/mul epilogue",
+      "dtype_slots": {
+        "combos": [
+          {
+            "input": "Float32",
+            "output": "Float32"
+          }
+        ]
+      }
+    },
+    {
+      "name": "Qw4MoeGemmQ4S32",
+      "description": "Grouped MoE prefill GEMM (skinny int8 tensor-core tiles from a Qw4MoeSort plan, 32-row tiles) over stacked Q4NK expert weights, fused silu/add/mul epilogue",
+      "dtype_slots": {
+        "combos": [
+          {
+            "input": "Float32",
+            "output": "Float32"
+          }
+        ]
+      },
+      "template": "Qw4MoeGemmQ4",
+      "defines": {
+        "SK_MT": 32,
+        "SK_CK": 8,
+        "SK_ST": 2,
+        "SK_KG": 4
+      }
+    },
+    {
+      "name": "Qw4MoeGemmQ4S64",
+      "description": "Grouped MoE prefill GEMM (skinny int8 tensor-core tiles from a Qw4MoeSort plan, 64-row tiles) over stacked Q4NK expert weights, fused silu/add/mul epilogue",
+      "dtype_slots": {
+        "combos": [
+          {
+            "input": "Float32",
+            "output": "Float32"
+          }
+        ]
+      },
+      "template": "Qw4MoeGemmQ4",
+      "defines": {
+        "SK_MT": 64,
+        "SK_CK": 4,
+        "SK_ST": 2,
+        "SK_KG": 2
+      }
+    },
+    {
+      "name": "Qw4MoeGemmQ6S32",
+      "description": "Grouped MoE prefill GEMM (skinny int8 tensor-core tiles from a Qw4MoeSort plan, 32-row tiles) over stacked Q6NK expert weights, fused silu/add/mul epilogue",
+      "dtype_slots": {
+        "combos": [
+          {
+            "input": "Float32",
+            "output": "Float32"
+          }
+        ]
+      },
+      "template": "Qw4MoeGemmQ6",
+      "defines": {
+        "SK_MT": 32,
+        "SK_CK": 8,
+        "SK_ST": 2,
+        "SK_KG": 4
+      }
+    },
+    {
+      "name": "Qw4MoeGemmQ6S64",
+      "description": "Grouped MoE prefill GEMM (skinny int8 tensor-core tiles from a Qw4MoeSort plan, 64-row tiles) over stacked Q6NK expert weights, fused silu/add/mul epilogue",
+      "dtype_slots": {
+        "combos": [
+          {
+            "input": "Float32",
+            "output": "Float32"
+          }
+        ]
+      },
+      "template": "Qw4MoeGemmQ6",
+      "defines": {
+        "SK_MT": 64,
+        "SK_CK": 4,
+        "SK_ST": 2,
+        "SK_KG": 2
+      }
+    }
+  ]
+}

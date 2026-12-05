@@ -338,6 +338,8 @@ enum OperatorEnum {
   // Gated DeltaNet linear attention and its helpers (SsmConv, HeadRMSNorm,
   // SigmoidGateMul); the op nodes tell their kernels apart via shaderKey.
   LinearAttention = OP_LINEAR_ATTENTION,
+  // qwen4exp kernels (hyper-connections, PLE, MoE, QSA indexer).
+  Qwen4Ops = OP_QWEN4,
 
   // ===========================================================================
   // Quantized matmul operations (371)

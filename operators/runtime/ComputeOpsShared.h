@@ -328,6 +328,9 @@
 #define OP_FUSED_ATTENTION 362
 #define OP_BATCHED_FUSED_ATTENTION 363
 #define OP_LINEAR_ATTENTION 364
+// qwen4exp building blocks: hyper-connections, PLE, MoE routing / grouped
+// expert matmuls, sparse-attention indexer (told apart via shaderKey).
+#define OP_QWEN4 365
 
 // =============================================================================
 // Quantized matmul operations (371)
