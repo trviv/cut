@@ -23,5 +23,15 @@ std::optional<std::vector<uint32_t>> compiledQw4MoeGemmQ4S32(DataType input, Dat
 std::optional<std::vector<uint32_t>> compiledQw4MoeGemmQ4S64(DataType input, DataType output);
 std::optional<std::vector<uint32_t>> compiledQw4MoeGemmQ6S32(DataType input, DataType output);
 std::optional<std::vector<uint32_t>> compiledQw4MoeGemmQ6S64(DataType input, DataType output);
+std::optional<std::vector<uint32_t>> compiledQw4KvWrite4(DataType input, DataType output);
+std::optional<std::vector<uint32_t>> compiledQw4KvWrite8(DataType input, DataType output);
+std::optional<std::vector<uint32_t>> compiledQw4IdxPool(DataType input, DataType output);
+std::optional<std::vector<uint32_t>> compiledQw4IdxCarry(DataType input, DataType output);
+std::optional<std::vector<uint32_t>> compiledQw4IdxQ(DataType input, DataType output);
+std::optional<std::vector<uint32_t>> compiledQw4IdxScore(DataType input, DataType output);
+std::optional<std::vector<uint32_t>> compiledQw4IdxTopK(DataType input, DataType output);
+std::optional<std::vector<uint32_t>> compiledQw4SparseAttn4(DataType input, DataType output);
+std::optional<std::vector<uint32_t>> compiledQw4SparseAttn8(DataType input, DataType output);
+std::optional<std::vector<uint32_t>> compiledQw4AttnCombine(DataType input, DataType output);
 
 } // namespace cut

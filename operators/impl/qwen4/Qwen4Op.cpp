@@ -4,6 +4,7 @@
 #include "Operations.h"
 #include "TensorStore.h"
 
+#include <algorithm>
 #include <cstring>
 #include <memory>
 #include <stdexcept>
@@ -39,6 +40,16 @@ enum Kernel : uint32_t {
   kMoeGemmQ4S64,
   kMoeGemmQ6S32,
   kMoeGemmQ6S64,
+  kKvWrite4,
+  kKvWrite8,
+  kIdxPool,
+  kIdxCarry,
+  kIdxQ,
+  kIdxScore,
+  kIdxTopK,
+  kSparseAttn4,
+  kSparseAttn8,
+  kAttnCombine,
 };
 
 void run(Operations &ops, TensorStore &store, uint32_t id,
@@ -309,6 +320,108 @@ void moeGemmQ6(Operations &ops, TensorStore &store, const Tensor &aq,
       {ceilDiv(N, 64) * gemmThreads(l.MT), l.maxTiles, 1}, bytesOf(pc));
 }
 
+void kvWrite(Operations &ops, TensorStore &store, const Tensor &src,
+             const Tensor &pos, const QuantKv &kv, uint32_t T, uint32_t nKv,
+             uint32_t srcStride, uint32_t kOff, uint32_t vOff,
+             const Qw4Rope &rope) {
+  struct {
+    uint32_t nKv, srcStride, kOff, vOff, ropeDims;
+    float log2Base;
+  } pc{nKv, srcStride, kOff, vOff, rope.dims, rope.log2Base};
+  const bool b8 = kv.bits == 8;
+  run(ops, store, b8 ? kKvWrite8 : kKvWrite4,
+      b8 ? compiledQw4KvWrite8 : compiledQw4KvWrite4,
+      b8 ? "Qw4KvWrite8" : "Qw4KvWrite4", {src, pos, kv.kq, kv.ks, kv.vq},
+      kv.vs, {nKv * 256, T, 2}, bytesOf(pc));
+}
+
+void idxPool(Operations &ops, TensorStore &store, const Tensor &krow,
+             const Tensor &pos, const Tensor &w, const Tensor &carry,
+             const Tensor &pooled, uint32_t T, uint32_t ldk,
+             const Qw4Rope &rope, float eps) {
+  struct {
+    uint32_t T, ldk, ropeDims;
+    float log2Base, eps;
+  } pc{T, ldk, rope.dims, rope.log2Base, eps};
+  run(ops, store, kIdxPool, compiledQw4IdxPool, "Qw4IdxPool",
+      {krow, pos, w, carry}, pooled, {(T / 4 + 1) * 128, 1, 1}, bytesOf(pc));
+}
+
+void idxCarry(Operations &ops, TensorStore &store, const Tensor &krow,
+              const Tensor &pos, const Tensor &carry, uint32_t T,
+              uint32_t ldk) {
+  struct {
+    uint32_t T, ldk;
+  } pc{T, ldk};
+  run(ops, store, kIdxCarry, compiledQw4IdxCarry, "Qw4IdxCarry", {krow, pos},
+      carry, {128, 1, 1}, bytesOf(pc));
+}
+
+void idxQ(Operations &ops, TensorStore &store, const Tensor &q,
+          const Tensor &pos, const Tensor &w, const Tensor &out, uint32_t T,
+          uint32_t ldq, uint32_t nHeads, const Qw4Rope &rope, float eps) {
+  struct {
+    uint32_t ldq, nHeads, ropeDims;
+    float log2Base, eps;
+  } pc{ldq, nHeads, rope.dims, rope.log2Base, eps};
+  run(ops, store, kIdxQ, compiledQw4IdxQ, "Qw4IdxQ", {q, pos, w}, out,
+      {nHeads * 128, T, 1}, bytesOf(pc));
+}
+
+void idxScore(Operations &ops, TensorStore &store, const Tensor &qh,
+              const Tensor &pooled, const Tensor &pos, const Tensor &S,
+              uint32_t rows, uint32_t rowOff, uint32_t nHeads, uint32_t ldS,
+              uint32_t nBlocks, float scale) {
+  struct {
+    uint32_t rows, rowOff, nHeads, ldS;
+    float scale;
+  } pc{rows, rowOff, nHeads, ldS, scale};
+  run(ops, store, kIdxScore, compiledQw4IdxScore, "Qw4IdxScore",
+      {qh, pooled, pos}, S,
+      {ceilDiv(std::max(nBlocks, 1u), 64) * 128, ceilDiv(rows, 64), 1},
+      bytesOf(pc));
+}
+
+void idxTopK(Operations &ops, TensorStore &store, const Tensor &S,
+             const Tensor &pos, const Tensor &sel, uint32_t rows,
+             uint32_t rowOff, uint32_t ldS, uint32_t K) {
+  if (K > 512)
+    throw std::runtime_error("qw4::idxTopK: at most 512 blocks");
+  struct {
+    uint32_t rows, rowOff, ldS, K;
+  } pc{rows, rowOff, ldS, K};
+  run(ops, store, kIdxTopK, compiledQw4IdxTopK, "Qw4IdxTopK", {S, pos}, sel,
+      {rows * 512, 1, 1}, bytesOf(pc));
+}
+
+void sparseAttn(Operations &ops, TensorStore &store, const Tensor &qsrc,
+                const Tensor &pos, const QuantKv &kv, const Tensor &sel,
+                const Tensor &out, uint32_t T, uint32_t nKv, uint32_t qStride,
+                uint32_t outStride, uint32_t K, uint32_t nSplit,
+                const Qw4Rope &rope, float scale) {
+  struct {
+    uint32_t T, nKv, qStride, outStride, K, nSplit, ropeDims;
+    float log2Base, scale;
+    uint32_t selRowOff;
+  } pc{T, nKv, qStride, outStride, K, nSplit, rope.dims, rope.log2Base, scale,
+       0};
+  const bool b8 = kv.bits == 8;
+  run(ops, store, b8 ? kSparseAttn8 : kSparseAttn4,
+      b8 ? compiledQw4SparseAttn8 : compiledQw4SparseAttn4,
+      b8 ? "Qw4SparseAttn8" : "Qw4SparseAttn4",
+      {qsrc, pos, kv.kq, kv.ks, kv.vq, kv.vs, sel}, out, {nKv * 256, T, nSplit},
+      bytesOf(pc));
+}
+
+void attnCombine(Operations &ops, TensorStore &store, const Tensor &part,
+                 const Tensor &out, uint32_t T, uint32_t nHeads,
+                 uint32_t nSplit, uint32_t outStride) {
+  struct {
+    uint32_t T, nHeads, nSplit, outStride;
+  } pc{T, nHeads, nSplit, outStride};
+  run(ops, store, kAttnCombine, compiledQw4AttnCombine, "Qw4AttnCombine",
+      {part}, out, {nHeads * 256, T, 1}, bytesOf(pc));
+}
 
 } // namespace qw4
 } // namespace cut

@@ -162,6 +162,68 @@ void moeGemmQ6(Operations &ops, TensorStore &store, const Tensor &aq,
                const Tensor &C, const Tensor &D, const MoePlan &layout,
                uint32_t N, uint32_t K, uint32_t scaleAStride, uint32_t fusion);
 
+// ---- QSA sparse attention (qwen4exp full-attention layers) ----
+
+/// Quantized KV rows of `bits` (4 or 8) bits per value, blocks of 32 with an
+/// fp16 scale: values [rows, D * bits / 8] Int8, scales [rows, D / 32]
+/// Float16, row = pos * nKv + head.
+struct QuantKv {
+  Tensor kq, ks, vq, vs;
+  uint32_t bits = 4;
+};
+
+/// Rope settings: NeoX pairs over the first ropeDims dims (attention heads:
+/// pairs (j, j + 128) of the permuted 256-dim head).
+struct Qw4Rope {
+  uint32_t dims = 64;
+  float log2Base = 0.0f;
+};
+
+/// K (roped) and V of T tokens at positions pos[t] into the cache; K / V rows
+/// at columns kOff / vOff of src (row stride srcStride).
+void kvWrite(Operations &ops, TensorStore &store, const Tensor &src,
+             const Tensor &pos, const QuantKv &kv, uint32_t T, uint32_t nKv,
+             uint32_t srcStride, uint32_t kOff, uint32_t vOff,
+             const Qw4Rope &rope);
+
+/// Pool the 4-token blocks completed by tokens [pos[0], pos[0] + T) into
+/// pooled (fp16 [maxBlocks, 128]); raw keys krow [T, ldk], earlier ones from
+/// carry [4, 128]. Then idxCarry saves the trailing incomplete block.
+void idxPool(Operations &ops, TensorStore &store, const Tensor &krow,
+             const Tensor &pos, const Tensor &w, const Tensor &carry,
+             const Tensor &pooled, uint32_t T, uint32_t ldk,
+             const Qw4Rope &rope, float eps);
+void idxCarry(Operations &ops, TensorStore &store, const Tensor &krow,
+              const Tensor &pos, const Tensor &carry, uint32_t T, uint32_t ldk);
+
+/// Indexer queries: fp16 [T, nHeads, 128] = rope(rmsnorm(q) * w).
+void idxQ(Operations &ops, TensorStore &store, const Tensor &q,
+          const Tensor &pos, const Tensor &w, const Tensor &out, uint32_t T,
+          uint32_t ldq, uint32_t nHeads, const Qw4Rope &rope, float eps);
+
+/// Scores S [rows, ldS] of queries [rowOff, rowOff + rows) against pooled
+/// blocks [0, nBlocks) (only b < nv(t) are written).
+void idxScore(Operations &ops, TensorStore &store, const Tensor &qh,
+              const Tensor &pooled, const Tensor &pos, const Tensor &S,
+              uint32_t rows, uint32_t rowOff, uint32_t nHeads, uint32_t ldS,
+              uint32_t nBlocks, float scale);
+
+/// Selected block ids (ascending) into sel rows [rowOff, rowOff + rows).
+void idxTopK(Operations &ops, TensorStore &store, const Tensor &S,
+             const Tensor &pos, const Tensor &sel, uint32_t rows,
+             uint32_t rowOff, uint32_t ldS, uint32_t K);
+
+/// QSA attention of T queries (q rows of qsrc, stride qStride) into out
+/// [T, nKv * 8 * 256] (nSplit == 1), or split partials into `out`
+/// [nSplit * T * nHeads, 260] for attnCombine.
+void sparseAttn(Operations &ops, TensorStore &store, const Tensor &qsrc,
+                const Tensor &pos, const QuantKv &kv, const Tensor &sel,
+                const Tensor &out, uint32_t T, uint32_t nKv, uint32_t qStride,
+                uint32_t outStride, uint32_t K, uint32_t nSplit,
+                const Qw4Rope &rope, float scale);
+void attnCombine(Operations &ops, TensorStore &store, const Tensor &part,
+                 const Tensor &out, uint32_t T, uint32_t nHeads,
+                 uint32_t nSplit, uint32_t outStride);
 
 } // namespace qw4
 } // namespace cut

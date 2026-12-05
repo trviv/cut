@@ -221,6 +221,142 @@
         "SK_ST": 2,
         "SK_KG": 2
       }
+    },
+    {
+      "name": "Qw4KvWrite4",
+      "description": "qwen4exp KV-cache write: K rope + q4_0-style quantization of K and V rows",
+      "dtype_slots": {
+        "combos": [
+          {
+            "input": "Float32",
+            "output": "Float32"
+          }
+        ]
+      },
+      "template": "Qw4KvWrite",
+      "defines": {
+        "QW4_KV_BITS": 4
+      }
+    },
+    {
+      "name": "Qw4KvWrite8",
+      "description": "qwen4exp KV-cache write: K rope + q8_0-style quantization of K and V rows",
+      "dtype_slots": {
+        "combos": [
+          {
+            "input": "Float32",
+            "output": "Float32"
+          }
+        ]
+      },
+      "template": "Qw4KvWrite",
+      "defines": {
+        "QW4_KV_BITS": 8
+      }
+    },
+    {
+      "name": "Qw4IdxPool",
+      "description": "QSA indexer: pool completed 4-token blocks of raw keys (mean, rmsnorm, rope) to fp16",
+      "dtype_slots": {
+        "combos": [
+          {
+            "input": "Float32",
+            "output": "Float32"
+          }
+        ]
+      }
+    },
+    {
+      "name": "Qw4IdxCarry",
+      "description": "QSA indexer: carry the raw keys of the trailing incomplete block",
+      "dtype_slots": {
+        "combos": [
+          {
+            "input": "Float32",
+            "output": "Float32"
+          }
+        ]
+      }
+    },
+    {
+      "name": "Qw4IdxQ",
+      "description": "QSA indexer queries: per-head rmsnorm, rope, fp16",
+      "dtype_slots": {
+        "combos": [
+          {
+            "input": "Float32",
+            "output": "Float32"
+          }
+        ]
+      }
+    },
+    {
+      "name": "Qw4IdxScore",
+      "description": "QSA lightning-indexer scores (sum over heads of relu(q.k)) on fp16 tensor cores",
+      "dtype_slots": {
+        "combos": [
+          {
+            "input": "Float32",
+            "output": "Float32"
+          }
+        ]
+      }
+    },
+    {
+      "name": "Qw4IdxTopK",
+      "description": "QSA top-K block selection per query (radix select, ascending ids)",
+      "dtype_slots": {
+        "combos": [
+          {
+            "input": "Float32",
+            "output": "Float32"
+          }
+        ]
+      }
+    },
+    {
+      "name": "Qw4SparseAttn4",
+      "description": "QSA sparse attention over the selected blocks + tail of a q4_0-style quantized KV cache",
+      "dtype_slots": {
+        "combos": [
+          {
+            "input": "Float32",
+            "output": "Float32"
+          }
+        ]
+      },
+      "template": "Qw4SparseAttn",
+      "defines": {
+        "QW4_KV_BITS": 4
+      }
+    },
+    {
+      "name": "Qw4SparseAttn8",
+      "description": "QSA sparse attention over the selected blocks + tail of a q8_0-style quantized KV cache",
+      "dtype_slots": {
+        "combos": [
+          {
+            "input": "Float32",
+            "output": "Float32"
+          }
+        ]
+      },
+      "template": "Qw4SparseAttn",
+      "defines": {
+        "QW4_KV_BITS": 8
+      }
+    },
+    {
+      "name": "Qw4AttnCombine",
+      "description": "Merge split-decode partials of Qw4SparseAttn",
+      "dtype_slots": {
+        "combos": [
+          {
+            "input": "Float32",
+            "output": "Float32"
+          }
+        ]
+      }
     }
   ]
 }
