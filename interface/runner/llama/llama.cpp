@@ -4268,8 +4268,10 @@ std::vector<std::string> pretokenizeQwen35(const std::string &text) {
 // Encode a text segment (no special tokens) using GPT-2 byte-level BPE.
 void LlamaModel::encodeBPESegment(const std::string &segment,
                                   std::vector<int> &ids) const {
-  auto pretokens = tokenizerPre_ == "qwen35" ? pretokenizeQwen35(segment)
-                                             : pretokenizeGPT2(segment);
+  // qwen4 uses the Qwen3.5 pre-tokenizer regex (llama.cpp maps both to it).
+  const bool qwen35Pre = tokenizerPre_ == "qwen35" || tokenizerPre_ == "qwen4";
+  auto pretokens = qwen35Pre ? pretokenizeQwen35(segment)
+                             : pretokenizeGPT2(segment);
 
   for (const auto &pt : pretokens) {
     // Convert each byte to its GPT-2 unicode character
