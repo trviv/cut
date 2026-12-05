@@ -1,7 +1,7 @@
 // Native CUDA counterpart of GdnGatedNorm.shader — keep semantics in lockstep.
 // Gated DeltaNet prefill, stage 3 of 3: the gated RMSNorm over each head's raw
 // scan output, in place, all tokens in parallel. One 128-thread block per
-// (head, token):  o = rmsnorm(o) * normW * silu(z)
+// (head, token):  o = rmsnorm(o) * normW * silu(z)   (sigmoid(z) when gateKind)
 #include "ComputeOpsShared.h"
 
 #define GDN_D 128
@@ -11,6 +11,7 @@ struct PushConstants {
     uint projStride;
     uint zOffset;
     float eps;
+    uint gateKind;  // 0 = silu(z) (Qwen3.5), 1 = sigmoid(z) (qwen4exp)
 };
 
 extern "C" __global__ void cut_main(const float* __restrict__ proj,
@@ -31,5 +32,5 @@ extern "C" __global__ void cut_main(const float* __restrict__ proj,
     const float total = red[0] + red[1] + red[2] + red[3];
     const float r = rsqrtf(total / (float)GDN_D + pc.eps);
     const float z = proj[(size_t)t * pc.projStride + pc.zOffset + h * GDN_D + tid];
-    outBuf[idx] = o * r * normW[tid] * (z / (1.0f + __expf(-z)));
+    outBuf[idx] = o * r * normW[tid] * ((pc.gateKind ? 1.0f : z) / (1.0f + __expf(-z)));
 }

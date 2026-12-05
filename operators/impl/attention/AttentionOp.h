@@ -387,6 +387,9 @@ public:
                       const Tensor &preallocOutput = {},
                       std::optional<uint32_t> spec = {});
 
+  /// Output gate sigmoid(z) instead of silu(z) (qwen4exp).
+  void setSigmoidGate(bool on) { gateKind_ = on ? 1u : 0u; }
+
   static constexpr uint32_t kHeadDim = 128;
 
   DataType outputDtype() const override { return DataType::Float32; }
@@ -398,6 +401,7 @@ public:
   std::string displayName() const override { return "GatedDeltaNet"; }
 
 private:
+  uint32_t gateKind_ = 0;
   uint32_t nTokens_, nKHeads_, nVHeads_, qkvStride_, projStride_;
   uint32_t zOffset_, betaOffset_, alphaOffset_, outStride_;
   float eps_;
@@ -504,6 +508,8 @@ public:
                      const Tensor &normWeight, const Tensor &out,
                      uint32_t nTokens, uint32_t nVHeads, uint32_t projStride,
                      uint32_t zOffset, float eps);
+  /// Output gate sigmoid(z) instead of silu(z) (qwen4exp).
+  void setSigmoidGate(bool on) { gateKind_ = on ? 1u : 0u; }
   DataType outputDtype() const override { return DataType::Float32; }
   std::optional<std::vector<uint32_t>> shader() const override;
   size_t shaderKey() const override { return shaderKeyWith(7); }
@@ -513,6 +519,7 @@ public:
   std::string displayName() const override { return "GdnGatedNorm"; }
 
 private:
+  uint32_t gateKind_ = 0;
   uint32_t nTokens_, nVHeads_, projStride_, zOffset_;
   float eps_;
 };

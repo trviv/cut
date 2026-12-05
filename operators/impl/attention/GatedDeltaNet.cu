@@ -19,6 +19,7 @@ struct PushConstants {
     uint outStride;
     float eps;
     float qScale;
+    uint gateKind;  // output gate: 0 = silu(z) (Qwen3.5), 1 = sigmoid(z) (qwen4exp)
 };
 
 // Block-wide sum over the HEAD_DIM-thread block, broadcast to every thread.
@@ -99,7 +100,7 @@ extern "C" __global__ void cut_main(const float* __restrict__ qkv,
         float oss = gdn_block_sum(o * o, red, tid);
         float r = rsqrtf(oss / (float)HEAD_DIM + pc.eps);
         outBuf[(size_t)t * pc.outStride + h * HEAD_DIM + tid] =
-            o * r * nw * (zv / (1.0f + expf(-zv)));
+            o * r * nw * ((pc.gateKind ? 1.0f : zv) / (1.0f + expf(-zv)));
     }
 
     #pragma unroll

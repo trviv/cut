@@ -812,9 +812,10 @@ std::vector<uint8_t> GatedDeltaNetOpNode::pushConstants() const {
     uint32_t nTokens, nKHeads, qkvStride, projStride;
     uint32_t zOffset, betaOffset, alphaOffset, outStride;
     float eps, qScale;
+    uint32_t gateKind;
   } pc{nTokens_,  nKHeads_,    qkvStride_,  projStride_,
        zOffset_,  betaOffset_, alphaOffset_, outStride_,
-       eps_,      1.0f / std::sqrt(static_cast<float>(kHeadDim))};
+       eps_,      1.0f / std::sqrt(static_cast<float>(kHeadDim)), gateKind_};
   return toBytes(pc);
 }
 
@@ -1006,7 +1007,9 @@ std::vector<uint8_t> GdnGatedNormOpNode::pushConstants() const {
   struct {
     uint32_t outStride, projStride, zOffset;
     float eps;
-  } pc{nVHeads_ * GatedDeltaNetOpNode::kHeadDim, projStride_, zOffset_, eps_};
+    uint32_t gateKind;
+  } pc{nVHeads_ * GatedDeltaNetOpNode::kHeadDim, projStride_, zOffset_, eps_,
+       gateKind_};
   return toBytes(pc);
 }
 

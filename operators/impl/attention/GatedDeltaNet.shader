@@ -36,6 +36,7 @@ struct PushConstants {
     uint outStride;
     float eps;     // L2-norm floor and gated-RMSNorm epsilon
     float qScale;  // 1 / sqrt(HEAD_DIM)
+    uint gateKind;  // 0 = silu(z), 1 = sigmoid(z)
 };
 [[vk::push_constant]] PushConstants pc;
 
@@ -126,7 +127,7 @@ void main(uint3 GTid : SV_GroupThreadID, uint3 Gid : SV_GroupID) {
         float oss = blockSum(o * o, tid);
         float r = rsqrt(oss / float(HEAD_DIM) + pc.eps);
         outBuf[t * pc.outStride + h * HEAD_DIM + tid] =
-            o * r * nw * (zv / (1.0 + exp(-zv)));
+            o * r * nw * ((pc.gateKind != 0u ? 1.0 : zv) / (1.0 + exp(-zv)));
     }
 
     [unroll]

@@ -12,6 +12,7 @@ struct PushConstants {
     uint projStride;
     uint zOffset;
     float eps;
+    uint gateKind;
 };
 [[vk::push_constant]] PushConstants pc;
 
@@ -40,5 +41,5 @@ void main(uint3 GTid : SV_GroupThreadID, uint3 Gid : SV_GroupID) {
     }
     float r = rsqrt(total / float(GDN_D) + pc.eps);
     float z = proj[t * pc.projStride + pc.zOffset + h * GDN_D + tid];
-    outBuf[idx] = o * r * normW[tid] * (z / (1.0 + exp(-z)));
+    outBuf[idx] = o * r * normW[tid] * ((pc.gateKind != 0u ? 1.0 : z) / (1.0 + exp(-z)));
 }

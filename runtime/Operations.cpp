@@ -1393,7 +1393,8 @@ Tensor Operations::gatedDeltaNet(const Tensor &qkv,
                                  uint32_t betaOffset,
                                  uint32_t alphaOffset,
                                  float eps,
-                                 const Tensor &preallocOutput) {
+                                 const Tensor &preallocOutput,
+                                 bool sigmoidGate) {
   // Prefill-sized batches take the three-stage path: the fused kernel keeps a
   // head's whole state in one workgroup and synchronizes per token, which is
   // ideal for decode but leaves most of the GPU idle over a long prompt.
@@ -1415,15 +1416,18 @@ Tensor Operations::gatedDeltaNet(const Tensor &qkv,
         *store_, qkv, qk, proj, ssmA, dtBias, state, out, nTokens, nKHeads,
         nVHeads, qkvStride, projStride, betaOffset, alphaOffset));
     barrier();
-    dispatch(std::make_unique<GdnGatedNormOpNode>(*store_, proj, normWeight, out,
-                                                  nTokens, nVHeads, projStride,
-                                                  zOffset, eps));
+    auto norm = std::make_unique<GdnGatedNormOpNode>(
+        *store_, proj, normWeight, out, nTokens, nVHeads, projStride, zOffset,
+        eps);
+    norm->setSigmoidGate(sigmoidGate);
+    dispatch(std::move(norm));
     return out;
   }
   auto node = std::make_unique<GatedDeltaNetOpNode>(
       *store_, qkv, proj, ssmA, dtBias, normWeight, state, nTokens, nKHeads,
       nVHeads, qkvStride, projStride, zOffset, betaOffset, alphaOffset, eps,
       preallocOutput);
+  node->setSigmoidGate(sigmoidGate);
   Tensor out = node->output();
   dispatch(std::move(node));
   return out;

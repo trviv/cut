@@ -502,7 +502,8 @@ public:
                        uint32_t betaOffset,
                        uint32_t alphaOffset,
                        float eps,
-                       const Tensor &preallocOutput = {});
+                       const Tensor &preallocOutput = {},
+                       bool sigmoidGate = false);
 
   /// In-place per-head RMSNorm with a shared [headDim] weight over nHeads
   /// heads starting at colOffset of each of nRows rows of `data`.
