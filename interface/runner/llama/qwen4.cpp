@@ -46,6 +46,18 @@ namespace {
 uint32_t roundUp4(uint32_t v) { return (v + 3) & ~3u; }
 uint32_t roundUpTo(uint32_t v, uint32_t m) { return (v + m - 1) / m * m; }
 
+// Bytes a tensor of this shape occupies (innermost dimension padded to 4).
+uint64_t allocBytes(const std::vector<uint32_t> &shape, cut::DataType dt) {
+  uint64_t n = 1;
+  for (size_t i = 0; i + 1 < shape.size(); ++i)
+    n *= shape[i];
+  n *= roundUp4(shape.back());
+  const uint64_t es = dt == cut::DataType::Int8      ? 1
+                      : dt == cut::DataType::Float16 ? 2
+                                                     : 4;
+  return n * es;
+}
+
 // Integer metadata arrays come in several widths depending on the writer.
 std::vector<uint64_t> metaU64s(const Metadata &meta, const std::string &key) {
   std::vector<uint64_t> out;
@@ -337,16 +349,62 @@ void LlamaModel::loadQwen4(const GGUFReader &reader) {
   const uint64_t otherBytes = (uint64_t(2600) + (S.mtp.nDraft ? 600 : 0)) << 20;
   const uint64_t reserve = (uint64_t(1450) << 20) + scoreScratch;
   const uint64_t vram = runtime_->deviceTotalMemoryBytes(dev);
-  std::vector<uint8_t> hostExperts(config_.n_layers, 0);
+  // Prefill stages a host layer's stacks into VRAM, one matrix and a range
+  // of experts at a time (CUT_QW4_STAGE=0: the GEMMs read them over PCIe,
+  // ~5 GB/s against ~17 for the bulk copy). The staging buffer holds
+  // CUT_QW4_STAGE_PARTS (default 4) -th of the largest stack; each tensor is
+  // 256-aligned within it.
+  static const bool kStage = [] {
+    const char *e = std::getenv("CUT_QW4_STAGE");
+    return !(e && std::atoi(e) == 0);
+  }();
+  static const uint32_t kStageParts = [] {
+    const char *e = std::getenv("CUT_QW4_STAGE_PARTS");
+    return static_cast<uint32_t>(std::max(1, e ? std::atoi(e) : 4));
+  }();
+  const uint32_t nTotS = (S.nExp + 1 + kStageParts - 1) / kStageParts;
+  S.stageExperts = nTotS;
+  struct StageLayout {
+    uint64_t off = 0;
+    uint64_t take(uint64_t bytes) {
+      const uint64_t o = off;
+      off = (off + bytes + 255) / 256 * 256;
+      return o;
+    }
+  };
+  const uint32_t F = S.ffExp;
+  const std::vector<uint32_t> gvShape{nTotS * F, D / 2},
+      gsShape{nTotS * F, 2 * (D / 32)}, gdShape{nTotS * F, 2 * (D / 256)};
+  const std::vector<uint32_t> d4v{nTotS * D, F / 2}, d4s{nTotS * D, 2 * (F / 32)},
+      d4d{nTotS * D, 2 * (F / 256)};
+  const std::vector<uint32_t> d6lo{nTotS * D, F / 2}, d6hi{nTotS * D, F / 4},
+      d6sc{nTotS * D, F / 16}, d6d{nTotS * D, F / 256};
+  uint64_t stageBytes = 0;
   {
-    uint32_t nHost = 0;
+    StageLayout gu, q4, q6;
+    gu.take(allocBytes(gvShape, cut::DataType::Int8));
+    gu.take(allocBytes(gsShape, cut::DataType::Int8));
+    gu.take(allocBytes(gdShape, cut::DataType::Float16));
+    q4.take(allocBytes(d4v, cut::DataType::Int8));
+    q4.take(allocBytes(d4s, cut::DataType::Int8));
+    q4.take(allocBytes(d4d, cut::DataType::Float16));
+    q6.take(allocBytes(d6lo, cut::DataType::Int8));
+    q6.take(allocBytes(d6hi, cut::DataType::Int8));
+    q6.take(allocBytes(d6sc, cut::DataType::Int8));
+    q6.take(allocBytes(d6d, cut::DataType::Float16));
+    stageBytes = std::max({gu.off, q4.off, q6.off});
+  }
+  std::vector<uint8_t> hostExperts(config_.n_layers, 0);
+  uint32_t nHost = 0;
+  {
     if (const char *e = std::getenv("CUT_QW4_HOST_EXPERT_LAYERS")) {
       nHost = std::min<uint32_t>(config_.n_layers, std::atoi(e));
     } else {
       uint64_t need = expertTotal + otherBytes + kvTotal + reserve;
       for (uint32_t i = config_.n_layers; i-- > 0 && need > vram;) {  // trunk only
         need -= expertBytes[i];
-        ++nHost;
+        if (nHost++ == 0 && kStage)
+          need += stageBytes;
       }
     }
     for (uint32_t k = 0; k < nHost; ++k)
@@ -354,7 +412,31 @@ void LlamaModel::loadQwen4(const GGUFReader &reader) {
     std::cout << "qwen4exp: VRAM plan: experts " << (expertTotal >> 20)
               << " MiB, KV + indexer " << (kvTotal >> 20) << " MiB (of "
               << (vram >> 20) << " MiB); expert stacks of " << nHost
-              << " layer(s) in host memory\n";
+              << " layer(s) in host memory"
+              << (nHost && kStage ? " (staged into VRAM for prefill)" : "")
+              << "\n";
+  }
+  if (nHost && kStage) {
+    auto &store = runtime_->store(dev);
+    S.stageBuf = store.createTensorEmpty(
+        {static_cast<uint32_t>(stageBytes)}, cut::DataType::Int8);
+    StageLayout lay;
+    auto view = [&](const std::vector<uint32_t> &shape, cut::DataType dt) {
+      return store.createTensorView(S.stageBuf, lay.take(allocBytes(shape, dt)),
+                                    shape, dt);
+    };
+    S.stageGateUp.values = view(gvShape, cut::DataType::Int8);
+    S.stageGateUp.scales = view(gsShape, cut::DataType::Int8);
+    S.stageGateUp.super = view(gdShape, cut::DataType::Float16);
+    lay.off = 0;
+    S.stageDownQ4.values = view(d4v, cut::DataType::Int8);
+    S.stageDownQ4.scales = view(d4s, cut::DataType::Int8);
+    S.stageDownQ4.super = view(d4d, cut::DataType::Float16);
+    lay.off = 0;
+    S.stageDownQ6.lo = view(d6lo, cut::DataType::Int8);
+    S.stageDownQ6.hi = view(d6hi, cut::DataType::Int8);
+    S.stageDownQ6.sc = view(d6sc, cut::DataType::Int8);
+    S.stageDownQ6.d = view(d6d, cut::DataType::Float16);
   }
 
   // The MTP head (layer n_layers) is loaded for speculative decoding only.
@@ -412,6 +494,7 @@ void LlamaModel::loadQwen4(const GGUFReader &reader) {
         throw std::runtime_error("qwen4exp: unsupported expert formats in " + blk);
       }
       const bool host = hostExperts[i] != 0;
+      L.hostExperts = host;
       L.gate = stackedQ4(blk + "ffn_gate_exps.weight",
                          blk + "ffn_gate_shexp.weight", nTot * S.ffExp, D, host);
       L.up = stackedQ4(blk + "ffn_up_exps.weight", blk + "ffn_up_shexp.weight",
@@ -970,6 +1053,55 @@ cut::ComputeHandle LlamaModel::qwen4Moe(uint32_t l, const cut::ComputeHandle &x,
   }
 
   // Grouped path: sort the routed rows by expert, one GEMM per matrix.
+  // Host-resident stacks are copied into the VRAM staging buffer right
+  // before their GEMM, a range of experts at a time, each range's GEMM
+  // skipping the other ranges' tiles (stream order keeps every copy behind
+  // the GEMM that read the previous one).
+  static const uint32_t kStageMin = [] {
+    const char *e = std::getenv("CUT_QW4_STAGE_MIN_TOKENS");
+    return e ? static_cast<uint32_t>(std::atoi(e)) : 256u;
+  }();
+  const bool staged = L.hostExperts && S.stageBuf && T >= kStageMin;
+  const uint32_t part = staged ? S.stageExperts : nTot;
+  // Copies experts [e0, e0 + cnt) of a stacked tensor (rowsPer rows each).
+  auto cpRange = [&](const cut::ComputeHandle &src, const cut::ComputeHandle &dst,
+                     uint32_t e0, uint32_t cnt, uint32_t rowsPer) {
+    const auto &t = store.getTensor(src);
+    const uint64_t rowBytes =
+        allocBytes(t.getShape(), t.getDtype()) / t.getShape()[0];
+    cut::qw4::stage(ops, store, src, dst, uint64_t(cnt) * rowsPer * rowBytes,
+                    uint64_t(e0) * rowsPer * rowBytes);
+  };
+  // gemm(weights, eBase, eCount) per range, on the staged copy or in place.
+  auto rangesQ4 = [&](const cut::qw4::MoeQ4 &w, const cut::qw4::MoeQ4 &dst,
+                      uint32_t rowsPer, auto gemm) {
+    if (!staged)
+      return gemm(w, 0u, ~0u);
+    for (uint32_t e0 = 0; e0 < nTot; e0 += part) {
+      const uint32_t cnt = std::min(part, nTot - e0);
+      ops.barrier(); // the previous GEMM is done reading the buffer
+      cpRange(w.values, dst.values, e0, cnt, rowsPer);
+      cpRange(w.scales, dst.scales, e0, cnt, rowsPer);
+      cpRange(w.super, dst.super, e0, cnt, rowsPer);
+      ops.barrier();
+      gemm(dst, e0, cnt);
+    }
+  };
+  auto rangesQ6 = [&](const cut::qw4::MoeQ6 &w, uint32_t rowsPer, auto gemm) {
+    if (!staged)
+      return gemm(w, 0u, ~0u);
+    const auto &dst = S.stageDownQ6;
+    for (uint32_t e0 = 0; e0 < nTot; e0 += part) {
+      const uint32_t cnt = std::min(part, nTot - e0);
+      ops.barrier();
+      cpRange(w.lo, dst.lo, e0, cnt, rowsPer);
+      cpRange(w.hi, dst.hi, e0, cnt, rowsPer);
+      cpRange(w.sc, dst.sc, e0, cnt, rowsPer);
+      cpRange(w.d, dst.d, e0, cnt, rowsPer);
+      ops.barrier();
+      gemm(dst, e0, cnt);
+    }
+  };
   const uint32_t MT = static_cast<uint64_t>(T) * S.topK / E >= 48 ? 64u : 32u;
   const auto lay = cut::qw4::MoePlan::make(T, slots, nTot, MT);
   auto plan = store.createTensorEmpty({lay.size}, cut::DataType::UInt32);
@@ -980,20 +1112,32 @@ cut::ComputeHandle LlamaModel::qwen4Moe(uint32_t l, const cut::ComputeHandle &x,
   cut::qw4::moeGatherQ8(ops, store, xq.first, xq.second, plan, xsq, xss, lay, D,
                         xsStride, lay.rowsCap);
   auto hg = store.createTensorEmpty({lay.rowsCap, F}, cut::DataType::Float32);
-  cut::qw4::moeGemmQ4(ops, store, xsq, xss, L.gate, plan, hg, {}, lay, F, D,
-                      lay.rowsCap, /*silu*/ 1);
+  rangesQ4(L.gate, S.stageGateUp, F,
+           [&](const cut::qw4::MoeQ4 &w, uint32_t e0, uint32_t cnt) {
+             cut::qw4::moeGemmQ4(ops, store, xsq, xss, w, plan, hg, {}, lay, F,
+                                 D, lay.rowsCap, /*silu*/ 1, e0, cnt);
+           });
   auto hu = store.createTensorEmpty({lay.rowsCap, F}, cut::DataType::Float32);
-  cut::qw4::moeGemmQ4(ops, store, xsq, xss, L.up, plan, hu, hg, lay, F, D,
-                      lay.rowsCap, /*mul*/ 3);
+  rangesQ4(L.up, S.stageGateUp, F,
+           [&](const cut::qw4::MoeQ4 &w, uint32_t e0, uint32_t cnt) {
+             cut::qw4::moeGemmQ4(ops, store, xsq, xss, w, plan, hu, hg, lay, F,
+                                 D, lay.rowsCap, /*mul*/ 3, e0, cnt);
+           });
   auto hq = ops.quantizeRowsQ8(hu);
   auto y = store.createTensorEmpty({lay.rowsCap, D}, cut::DataType::Float32);
   const uint32_t hqStride = roundUpTo(lay.rowsCap, 128);
   if (L.downQ6)
-    cut::qw4::moeGemmQ6(ops, store, hq.first, hq.second, L.downQ6w, plan, y, {},
-                        lay, D, F, hqStride, 0);
+    rangesQ6(L.downQ6w, D,
+             [&](const cut::qw4::MoeQ6 &w, uint32_t e0, uint32_t cnt) {
+               cut::qw4::moeGemmQ6(ops, store, hq.first, hq.second, w, plan, y,
+                                   {}, lay, D, F, hqStride, 0, e0, cnt);
+             });
   else
-    cut::qw4::moeGemmQ4(ops, store, hq.first, hq.second, L.downQ4, plan, y, {},
-                        lay, D, F, hqStride, 0);
+    rangesQ4(L.downQ4, S.stageDownQ4, D,
+             [&](const cut::qw4::MoeQ4 &w, uint32_t e0, uint32_t cnt) {
+               cut::qw4::moeGemmQ4(ops, store, hq.first, hq.second, w, plan, y,
+                                   {}, lay, D, F, hqStride, 0, e0, cnt);
+             });
   cut::qw4::moeCombine(ops, store, y, wts, plan, out, T, slots, D, D, D,
                        lay.rowOfOff);
   return out;

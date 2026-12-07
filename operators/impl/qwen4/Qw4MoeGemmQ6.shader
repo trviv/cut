@@ -22,6 +22,8 @@ struct PushConstants {
     uint scStride;
     uint dStride;
     uint kSplit;
+    uint eBase;
+    uint eCount;
 };
 [[vk::push_constant]] PushConstants pc;
 
@@ -77,7 +79,9 @@ void main(uint3 GTid : SV_GroupThreadID, uint3 Gid : SV_GroupID) {
     for (uint i = GTid.x; i < SK_MT * 64u; i += SK_THREADS) {
         if (Gid.y >= plan[0]) return;
         uint mEnd = plan[16u + 3u * Gid.y + 1u];
-        uint eRow = plan[16u + 3u * Gid.y + 2u] * pc.N;
+        uint eId = plan[16u + 3u * Gid.y + 2u];
+        if (eId < pc.eBase || eId - pc.eBase >= pc.eCount) return;
+        uint eRow = (eId - pc.eBase) * pc.N;
         uint m = plan[16u + 3u * Gid.y] + i / 64u;
         uint n = Gid.x * 64u + i % 64u;
         if (m < mEnd && n < pc.N) {

@@ -48,6 +48,7 @@ struct Qwen4Layer {
   bool downQ6 = false;
   cut::qw4::MoeQ4 downQ4; // [(nExp+1) * dim, ffExp]
   cut::qw4::MoeQ6 downQ6w;
+  bool hostExperts = false; // expert stacks in pinned host memory
 
   // PLE (one layer).
   bool ple = false;
@@ -121,6 +122,15 @@ struct Qwen4State {
   uint32_t kpool = 4;
   cut::qw4::Qw4Rope rope;
   uint32_t chunkEnd = 0; // prefill: position after the current chunk
+
+  // Prefill staging of host-resident expert stacks, one matrix at a time:
+  // a VRAM buffer viewed as part of a gate / up stack or of a Q4 / Q6 down
+  // stack (all at offset 0).
+  // Each stack goes through it in parts of stageExperts experts.
+  cut::ComputeHandle stageBuf;
+  cut::qw4::MoeQ4 stageGateUp, stageDownQ4;
+  cut::qw4::MoeQ6 stageDownQ6;
+  uint32_t stageExperts = 0;
 
   Qwen4Mtp mtp;
   // Verify-pass capture of the Gated DeltaNet input projections (per layer)

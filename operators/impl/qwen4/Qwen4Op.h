@@ -156,11 +156,13 @@ void moeGemvQ6(Operations &ops, TensorStore &store, const Tensor &aq,
 void moeGemmQ4(Operations &ops, TensorStore &store, const Tensor &aq,
                const Tensor &as, const MoeQ4 &w, const Tensor &plan,
                const Tensor &C, const Tensor &D, const MoePlan &layout,
-               uint32_t N, uint32_t K, uint32_t scaleAStride, uint32_t fusion);
+               uint32_t N, uint32_t K, uint32_t scaleAStride, uint32_t fusion,
+               uint32_t eBase = 0, uint32_t eCount = ~0u);
 void moeGemmQ6(Operations &ops, TensorStore &store, const Tensor &aq,
                const Tensor &as, const MoeQ6 &w, const Tensor &plan,
                const Tensor &C, const Tensor &D, const MoePlan &layout,
-               uint32_t N, uint32_t K, uint32_t scaleAStride, uint32_t fusion);
+               uint32_t N, uint32_t K, uint32_t scaleAStride, uint32_t fusion,
+               uint32_t eBase = 0, uint32_t eCount = ~0u);
 
 // ---- QSA sparse attention (qwen4exp full-attention layers) ----
 
@@ -248,6 +250,10 @@ void copy(Operations &ops, TensorStore &store, const Tensor &src,
           const Tensor &dst, uint32_t n, uint32_t srcOff = 0,
           uint32_t dstOff = 0, const Tensor &sel = {},
           uint32_t rowStride = 0);
+
+/// dst[0, bytes) = src[srcOffset, srcOffset + bytes) (multiples of 16).
+void stage(Operations &ops, TensorStore &store, const Tensor &src,
+           const Tensor &dst, size_t bytes, size_t srcOffset = 0);
 
 /// out[r] = argmax of x[r][0, n) (row stride ld), out UInt32 [rows].
 void argmaxRows(Operations &ops, TensorStore &store, const Tensor &x,

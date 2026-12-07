@@ -54,6 +54,7 @@ enum Kernel : uint32_t {
   kCopy,
   kArgmaxRows,
   kSparseAttnMma,
+  kStage,
 };
 
 void run(Operations &ops, TensorStore &store, uint32_t id,
@@ -287,7 +288,8 @@ uint32_t gemmThreads(uint32_t MT) { return MT == 32 ? 512u : 256u; }
 void moeGemmQ4(Operations &ops, TensorStore &store, const Tensor &aq,
                const Tensor &as, const MoeQ4 &w, const Tensor &plan,
                const Tensor &C, const Tensor &D, const MoePlan &l, uint32_t N,
-               uint32_t K, uint32_t scaleAStride, uint32_t fusion) {
+               uint32_t K, uint32_t scaleAStride, uint32_t fusion,
+               uint32_t eBase, uint32_t eCount) {
   if (l.MT != 32 && l.MT != 64)
     throw std::runtime_error("qw4::moeGemmQ4: tiles of 32 or 64 rows");
   if (K % 256 != 0)
@@ -295,9 +297,10 @@ void moeGemmQ4(Operations &ops, TensorStore &store, const Tensor &aq,
   const uint32_t nb = K / 32;
   struct {
     uint32_t M, N, K, scaleAStride, scaleBStride, strideC, fusion, dmStride,
-        kSplit;
+        kSplit, eBase, eCount;
   } pc{l.rowsCap, N, K, scaleAStride, roundUpTo(2 * nb, 4) / 2,
-       roundUpTo(N, 4), fusion, roundUpTo(2 * (K / 256), 4) / 2, 0};
+       roundUpTo(N, 4), fusion, roundUpTo(2 * (K / 256), 4) / 2, 0,
+       eBase, eCount};
   const bool s32 = l.MT == 32;
   run(ops, store, s32 ? kMoeGemmQ4S32 : kMoeGemmQ4S64,
       s32 ? compiledQw4MoeGemmQ4S32 : compiledQw4MoeGemmQ4S64,
@@ -309,15 +312,17 @@ void moeGemmQ4(Operations &ops, TensorStore &store, const Tensor &aq,
 void moeGemmQ6(Operations &ops, TensorStore &store, const Tensor &aq,
                const Tensor &as, const MoeQ6 &w, const Tensor &plan,
                const Tensor &C, const Tensor &D, const MoePlan &l, uint32_t N,
-               uint32_t K, uint32_t scaleAStride, uint32_t fusion) {
+               uint32_t K, uint32_t scaleAStride, uint32_t fusion,
+               uint32_t eBase, uint32_t eCount) {
   if (l.MT != 32 && l.MT != 64)
     throw std::runtime_error("qw4::moeGemmQ6: tiles of 32 or 64 rows");
   if (K % 256 != 0)
     throw std::runtime_error("qw4::moeGemmQ6: K must be a multiple of 256");
   struct {
-    uint32_t M, N, K, scaleAStride, strideC, fusion, scStride, dStride, kSplit;
+    uint32_t M, N, K, scaleAStride, strideC, fusion, scStride, dStride, kSplit,
+        eBase, eCount;
   } pc{l.rowsCap, N, K, scaleAStride, roundUpTo(N, 4), fusion,
-       roundUpTo(K / 16, 4), roundUpTo(K / 256, 4), 0};
+       roundUpTo(K / 16, 4), roundUpTo(K / 256, 4), 0, eBase, eCount};
   const bool s32 = l.MT == 32;
   run(ops, store, s32 ? kMoeGemmQ6S32 : kMoeGemmQ6S64,
       s32 ? compiledQw4MoeGemmQ6S32 : compiledQw4MoeGemmQ6S64,
@@ -467,6 +472,20 @@ void copy(Operations &ops, TensorStore &store, const Tensor &src,
   } pc{n, srcOff, dstOff, rowStride, sel ? 1u : 0u};
   run(ops, store, kCopy, compiledQw4Copy, "Qw4Copy", {src, sel ? sel : src},
       dst, {roundUpTo(n, 256), 1, 1}, bytesOf(pc));
+}
+
+void stage(Operations &ops, TensorStore &store, const Tensor &src,
+           const Tensor &dst, size_t bytes, size_t srcOffset) {
+  if (bytes % 16 != 0 || srcOffset % 16 != 0 ||
+      (bytes + srcOffset) / 16 > 0xFFFFFFFFull)
+    throw std::runtime_error(
+        "qw4::stage: size and offset must be multiples of 16 bytes");
+  struct {
+    uint32_t n16, srcOff16;
+  } pc{static_cast<uint32_t>(bytes / 16), static_cast<uint32_t>(srcOffset / 16)};
+  // 2048 blocks of 256 threads: enough loads in flight to fill the link.
+  run(ops, store, kStage, compiledQw4Stage, "Qw4Stage", {src}, dst,
+      {2048 * 256, 1, 1}, bytesOf(pc));
 }
 
 void argmaxRows(Operations &ops, TensorStore &store, const Tensor &x,

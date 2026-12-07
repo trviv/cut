@@ -29,6 +29,8 @@ struct PushConstants {
     uint fusion;
     uint dmStride;
     uint kSplit;
+    uint eBase;
+    uint eCount;
 };
 [[vk::push_constant]] PushConstants pc;
 
@@ -61,7 +63,9 @@ void main(uint3 GTid : SV_GroupThreadID, uint3 Gid : SV_GroupID) {
     uint n0 = Gid.x * 64u;
     uint m0 = plan[16u + 3u * Gid.y];
     uint mEnd = plan[16u + 3u * Gid.y + 1u];
-    uint eRow = plan[16u + 3u * Gid.y + 2u] * pc.N;
+    uint eId = plan[16u + 3u * Gid.y + 2u];
+    if (eId < pc.eBase || eId - pc.eBase >= pc.eCount) return;
+    uint eRow = (eId - pc.eBase) * pc.N;
     uint nb = pc.K >> 5;
     // Split-K (kSplit != 0): workgroup z covers K blocks [kbBeg, kbEnd) and
     // stores raw partials to slice z of C (see SplitKReduce).

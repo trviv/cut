@@ -60,6 +60,8 @@ struct PushConstants {
     uint scStride;      // row stride of bSc (bytes)
     uint dStride;       // row stride of bD (halfs)
     uint kSplit;        // K blocks per split (0 = no split; see SplitKReduce)
+    uint eBase;         // experts [eBase, eBase + eCount) only; the weights
+    uint eCount;        // hold that range, expert eBase first
 };
 
 static __device__ __forceinline__ unsigned int cut_mq6s_smem(const void* p) {
@@ -143,7 +145,9 @@ extern "C" __global__ void __launch_bounds__(SK_THREADS, 256 / SK_THREADS > 0 ? 
     if (blockIdx.y >= plan[0]) return;  // whole block exits together
     const uint m0 = plan[16u + 3u * blockIdx.y];
     const uint mEnd = plan[16u + 3u * blockIdx.y + 1u];
-    const size_t eRow = (size_t)plan[16u + 3u * blockIdx.y + 2u] * pc.N;
+    const uint eId = plan[16u + 3u * blockIdx.y + 2u];
+    if (eId < pc.eBase || eId - pc.eBase >= pc.eCount) return;  // another range's tile
+    const size_t eRow = (size_t)(eId - pc.eBase) * pc.N;
     const uint n0 = blockIdx.x * SK_ROWS;
     const uint nb = pc.K >> 5;
     const uint kb0 = pc.kSplit ? blockIdx.z * pc.kSplit : 0u;

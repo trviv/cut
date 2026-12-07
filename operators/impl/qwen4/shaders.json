@@ -395,6 +395,18 @@
       }
     },
     {
+      "name": "Qw4Stage",
+      "description": "Bulk 16-byte copy (host-resident expert stacks into a VRAM staging buffer for prefill)",
+      "dtype_slots": {
+        "combos": [
+          {
+            "input": "Float32",
+            "output": "Float32"
+          }
+        ]
+      }
+    },
+    {
       "name": "Qw4ArgmaxRows",
       "description": "Row-wise argmax (ties to the lower index)",
       "dtype_slots": {

@@ -36,6 +36,7 @@ std::optional<std::vector<uint32_t>> compiledQw4SparseAttnMma(DataType input, Da
 std::optional<std::vector<uint32_t>> compiledQw4AttnCombine(DataType input, DataType output);
 std::optional<std::vector<uint32_t>> compiledQw4MtpIn(DataType input, DataType output);
 std::optional<std::vector<uint32_t>> compiledQw4Copy(DataType input, DataType output);
+std::optional<std::vector<uint32_t>> compiledQw4Stage(DataType input, DataType output);
 std::optional<std::vector<uint32_t>> compiledQw4ArgmaxRows(DataType input, DataType output);
 
 } // namespace cut
