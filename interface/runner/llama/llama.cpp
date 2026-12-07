@@ -3336,10 +3336,17 @@ int LlamaModel::prefillBatched(const std::vector<int> &tokens) {
   int next = -1;
   for (uint32_t start = 0; start < total; start += kChunk) {
     const uint32_t count = std::min(kChunk, total - start);
+    // qwen4exp: fault in the next chunk's PLE rows while this one runs.
+    if (config_.qwen4) {
+      const uint32_t nextStart = start + count;
+      qwen4PleWarm(tokens, nextStart, std::min(kChunk, total - nextStart));
+    }
     std::vector<int> chunk(tokens.begin() + start,
                            tokens.begin() + start + count);
     next = prefillBatchedChunk(chunk, start, start + count == total);
   }
+  if (config_.qwen4)
+    qwen4PleWarm(tokens, 0, 0);
   return next;
 }
 

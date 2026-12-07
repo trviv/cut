@@ -14,6 +14,7 @@ class Runtime;
 
 #include <cstdint>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace gguf {
@@ -108,6 +109,9 @@ struct Qwen4State {
 
   // Tokens of the sequence so far (PLE n-gram context).
   std::vector<int> history;
+  // Chunked prefill: background thread faulting in the next chunk's table
+  // rows while the GPU runs the current one.
+  std::thread pleWarm;
 
   // Decode: PLE embedding row [dim] written by the host before each step.
   cut::ComputeHandle pleDecodeBuf;

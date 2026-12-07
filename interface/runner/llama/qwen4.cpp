@@ -29,11 +29,14 @@
 #include <stdexcept>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <thread>
 #include <unistd.h>
 
 namespace gguf {
 
 Qwen4State::~Qwen4State() {
+  if (pleWarm.joinable())
+    pleWarm.join();
   if (mapBase)
     munmap(mapBase, mapLen);
 }
@@ -626,24 +629,22 @@ void LlamaModel::resetQwen4State() {
 // PLE n-gram embeddings (host)
 // ============================================================================
 
-void LlamaModel::qwen4PleRows(const std::vector<int> &tokens,
-                              std::vector<float> &out) {
-  auto &S = *q4_;
-  const uint32_t n = static_cast<uint32_t>(tokens.size());
-  const uint32_t NH = S.pleHeads(), HD = S.pleHeadDim, G = S.pleNgram;
-  out.assign(static_cast<size_t>(n) * NH * HD, 0.0f);
-  const size_t base = S.history.size();
-  auto tokenAt = [&](int64_t c) -> int64_t {
-    if (c < 0)
-      return -1;
-    return c < static_cast<int64_t>(base) ? S.history[c] : tokens[c - base];
-  };
+namespace {
+
+// PLE table rows of tokens [base, base + n): head h of token i is
+// ids[i * heads + h]. tokenAt(c) is the token at sequence position c (< 0
+// before the sequence start).
+template <typename TokenAt>
+void pleRowIds(const Qwen4State &S, uint32_t n, int64_t base, TokenAt tokenAt,
+               std::vector<uint64_t> &ids) {
+  const uint32_t NH = S.pleHeads(), G = S.pleNgram;
+  ids.assign(static_cast<size_t>(n) * NH, 0);
   std::vector<uint64_t> ctx(G);
   for (uint32_t i = 0; i < n; ++i) {
-    const int64_t c = static_cast<int64_t>(base) + i;
+    const int64_t c = base + i;
     // An EOS (or the sequence start) in the window cuts everything before
     // it; the token's own EOS does not.
-    ctx[0] = static_cast<uint64_t>(tokens[i]);
+    ctx[0] = static_cast<uint64_t>(tokenAt(c));
     bool cut = false;
     for (uint32_t s = 1; s < G; ++s) {
       const int64_t t = cut ? -1 : tokenAt(c - s);
@@ -656,12 +657,89 @@ void LlamaModel::qwen4PleRows(const std::vector<int> &tokens,
         mixed ^= ctx[j] * S.pleMult[j];
       for (uint32_t h = 0; h < S.pleHeadsPer; ++h) {
         const uint32_t head = (g - 2) * S.pleHeadsPer + h;
-        const uint64_t row = mixed % S.pleVocab[head] + S.pleOff[head];
-        dequantQ5_0Row(S.pleTable + row * S.pleRowBytes, HD,
-                       out.data() + (static_cast<size_t>(i) * NH + head) * HD);
+        ids[static_cast<size_t>(i) * NH + head] =
+            mixed % S.pleVocab[head] + S.pleOff[head];
       }
     }
   }
+}
+
+// fn(begin, end) over [0, total) on up to CUT_QW4_PLE_THREADS threads
+// (default 8). The table is mmapped and its random rows page-fault from disk
+// when the page cache does not hold them; several threads keep those reads
+// in flight together.
+template <typename Fn> void pleParallel(size_t total, Fn fn) {
+  static const uint32_t kThreads = [] {
+    const char *e = std::getenv("CUT_QW4_PLE_THREADS");
+    return static_cast<uint32_t>(std::max(1, e ? std::atoi(e) : 8));
+  }();
+  const uint32_t nt =
+      static_cast<uint32_t>(std::min<size_t>(kThreads, total / 256 + 1));
+  if (nt <= 1) {
+    fn(size_t{0}, total);
+    return;
+  }
+  std::vector<std::thread> pool;
+  const size_t per = (total + nt - 1) / nt;
+  for (uint32_t w = 1; w < nt; ++w)
+    pool.emplace_back(fn, std::min(total, w * per),
+                      std::min(total, (w + 1) * per));
+  fn(size_t{0}, std::min(total, per));
+  for (auto &th : pool)
+    th.join();
+}
+
+} // namespace
+
+void LlamaModel::qwen4PleWarm(const std::vector<int> &tokens, uint32_t start,
+                              uint32_t count) {
+  auto &S = *q4_;
+  if (S.pleWarm.joinable())
+    S.pleWarm.join();
+  if (count == 0 || !S.pleTable)
+    return;
+  // The rows' n-gram context: up to G - 1 tokens before the range.
+  const uint32_t from = start - std::min(start, S.pleNgram - 1);
+  std::vector<int> slice(tokens.begin() + from,
+                         tokens.begin() + start + count);
+  S.pleWarm = std::thread([&S, slice = std::move(slice), from, start,
+                           count]() {
+    auto tokenAt = [&](int64_t c) -> int64_t {
+      return c < static_cast<int64_t>(from) ? -1 : slice[c - from];
+    };
+    std::vector<uint64_t> ids;
+    pleRowIds(S, count, start, tokenAt, ids);
+    // Touch the first and last byte of every row.
+    pleParallel(ids.size(), [&](size_t b, size_t e) {
+      for (size_t k = b; k < e; ++k) {
+        const volatile uint8_t *row = S.pleTable + ids[k] * S.pleRowBytes;
+        (void)row[0];
+        (void)row[S.pleRowBytes - 1];
+      }
+    });
+  });
+}
+
+void LlamaModel::qwen4PleRows(const std::vector<int> &tokens,
+                              std::vector<float> &out) {
+  auto &S = *q4_;
+  const uint32_t n = static_cast<uint32_t>(tokens.size());
+  const uint32_t NH = S.pleHeads(), HD = S.pleHeadDim;
+  out.assign(static_cast<size_t>(n) * NH * HD, 0.0f);
+  const size_t base = S.history.size();
+  auto tokenAt = [&](int64_t c) -> int64_t {
+    if (c < 0)
+      return -1;
+    return c < static_cast<int64_t>(base) ? S.history[c] : tokens[c - base];
+  };
+  // Row ids first (cheap), then the dequant reads on several threads.
+  std::vector<uint64_t> rowIds;
+  pleRowIds(S, n, static_cast<int64_t>(base), tokenAt, rowIds);
+  pleParallel(rowIds.size(), [&](size_t b, size_t e) {
+    for (size_t k = b; k < e; ++k)
+      dequantQ5_0Row(S.pleTable + rowIds[k] * S.pleRowBytes, HD,
+                     out.data() + k * HD);
+  });
   S.history.insert(S.history.end(), tokens.begin(), tokens.end());
 }
 
@@ -1063,8 +1141,11 @@ int LlamaModel::prefillQwen4Chunk(const std::vector<int> &tokens,
       const double s = std::chrono::duration<double>(
                            std::chrono::steady_clock::now() - t0)
                            .count();
-      fprintf(stderr, "[prefill] %u tokens done, chunk %.2f s (%.0f tok/s)\n",
-              posOffset + T, s, T / s);
+      fprintf(stderr,
+              "[prefill] %u tokens done, chunk %.2f s (%.0f tok/s), PLE "
+              "gather %.3f s\n",
+              posOffset + T, s, T / s,
+              std::chrono::duration<double>(t1 - t0).count());
     }
     return -1;
   }

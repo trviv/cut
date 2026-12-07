@@ -380,6 +380,11 @@ private:
   /// PLE embeddings [n, dim] of `tokens` appended to q4_->history (the
   /// n-gram context reads the tokens before them).
   void qwen4PleRows(const std::vector<int> &tokens, std::vector<float> &out);
+  /// Start faulting in the PLE table rows of tokens [start, start + count)
+  /// (n-gram context from `tokens`) on a background thread; waits for the
+  /// previous one. count == 0 only waits.
+  void qwen4PleWarm(const std::vector<int> &tokens, uint32_t start,
+                    uint32_t count);
   /// Upload a Q4_K / Q6_K tensor as Q4_NK / Q6_NK (scaled by `scale` when not
   /// 1, exactly for powers of two), else as Q8_0 / plain.
   WeightHandle uploadNK(const GGUFReader &reader, const std::string &name,
