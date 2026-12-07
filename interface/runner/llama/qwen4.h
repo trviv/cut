@@ -64,6 +64,25 @@ struct Qwen4Layer {
   cut::ComputeHandle pooled, carry;
 };
 
+// Forward modes: chunked prefill (positions from a buffer, indexer sized for
+// the chunk), single-token decode (positions from the runtime params) and a
+// recorded batch of a few tokens (positions from a mapped buffer).
+enum : int { kQ4Prefill = 0, kQ4Decode = 1, kQ4Batch = 2 };
+
+/// MTP speculative decoding state (CUT_QW4_MTP=<draft tokens>).
+struct Qwen4Mtp {
+  uint32_t nDraft = 0, layer = 0;
+  WeightHandle ehProj, headDown, headUp;
+  cut::ComputeHandle enorm, hnorm, headNorm;
+  cut::ComputeHandle pendingH, mtpH;               // trunk / head residuals [hc*dim]
+  cut::ComputeHandle draftTok, draftPos, draftArg; // draft step io
+  cut::ComputeHandle verTok, verPos, verPle, verArg, sel, verRes;
+  std::vector<cut::ComputeHandle> ssmSnap, convSnap;
+  cut::ComputeHandle pleSnap;
+  cut::ComputeHandle seedCB, draftCB, verifyCB, commitCB;
+  std::vector<cut::ComputeHandle> replayCB; // [m]: roll back to m tokens
+};
+
 struct Qwen4State {
   uint32_t hc = 4, lowRank = 256, nExp = 256, topK = 8, ffExp = 512;
   uint32_t slots() const { return topK + 1; }
@@ -98,6 +117,13 @@ struct Qwen4State {
   uint32_t kpool = 4;
   cut::qw4::Qw4Rope rope;
   uint32_t chunkEnd = 0; // prefill: position after the current chunk
+
+  Qwen4Mtp mtp;
+  // Verify-pass capture of the Gated DeltaNet input projections (per layer)
+  // and the PLE conv rows, replayed on rollback.
+  bool capture = false;
+  std::vector<cut::ComputeHandle> capFused;
+  cut::ComputeHandle capNormed;
 
   ~Qwen4State();
 };

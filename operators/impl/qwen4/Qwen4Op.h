@@ -225,5 +225,25 @@ void attnCombine(Operations &ops, TensorStore &store, const Tensor &part,
                  const Tensor &out, uint32_t T, uint32_t nHeads,
                  uint32_t nSplit, uint32_t outStride);
 
+// ---- MTP speculative decoding helpers ----
+
+/// MTP head input: out [T * hc, 2D] rows [rmsnorm(e[t]) * enorm ;
+/// rmsnorm(h[t][s]) * hnorm[s]] for embeddings e [T, D], residuals h
+/// [T, hc * D].
+void mtpIn(Operations &ops, TensorStore &store, const Tensor &e,
+           const Tensor &h, const Tensor &enorm, const Tensor &hnorm,
+           const Tensor &out, uint32_t T, uint32_t hc, uint32_t D, float eps);
+
+/// dst[dstOff + i] = src[srcOff + r * rowStride + i], i < n, with r = sel[0]
+/// (UInt32 buffer, read at run time) when sel is given, else 0.
+void copy(Operations &ops, TensorStore &store, const Tensor &src,
+          const Tensor &dst, uint32_t n, uint32_t srcOff = 0,
+          uint32_t dstOff = 0, const Tensor &sel = {},
+          uint32_t rowStride = 0);
+
+/// out[r] = argmax of x[r][0, n) (row stride ld), out UInt32 [rows].
+void argmaxRows(Operations &ops, TensorStore &store, const Tensor &x,
+                const Tensor &out, uint32_t rows, uint32_t n, uint32_t ld);
+
 } // namespace qw4
 } // namespace cut

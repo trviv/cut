@@ -357,6 +357,42 @@
           }
         ]
       }
+    },
+    {
+      "name": "Qw4MtpIn",
+      "description": "qwen4exp MTP head input rows: normalized token embedding next to each normalized residual stream",
+      "dtype_slots": {
+        "combos": [
+          {
+            "input": "Float32",
+            "output": "Float32"
+          }
+        ]
+      }
+    },
+    {
+      "name": "Qw4Copy",
+      "description": "Float copy with an optional run-time row offset (state snapshots, residual hand-off)",
+      "dtype_slots": {
+        "combos": [
+          {
+            "input": "Float32",
+            "output": "Float32"
+          }
+        ]
+      }
+    },
+    {
+      "name": "Qw4ArgmaxRows",
+      "description": "Row-wise argmax (ties to the lower index)",
+      "dtype_slots": {
+        "combos": [
+          {
+            "input": "Float32",
+            "output": "Float32"
+          }
+        ]
+      }
     }
   ]
 }

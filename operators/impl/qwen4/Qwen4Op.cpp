@@ -50,6 +50,9 @@ enum Kernel : uint32_t {
   kSparseAttn4,
   kSparseAttn8,
   kAttnCombine,
+  kMtpIn,
+  kCopy,
+  kArgmaxRows,
 };
 
 void run(Operations &ops, TensorStore &store, uint32_t id,
@@ -196,10 +199,12 @@ MoePlan MoePlan::make(uint32_t T, uint32_t slots, uint32_t nExp, uint32_t MT) {
   p.slots = slots;
   p.nExp = nExp;
   p.MT = MT;
-  // Segments pad to multiples of 8; 128 rows of slack past the last used row
-  // keep the GEMMs' unconditional MT-row scale reads inside the buffers.
-  p.rowsCap = roundUpTo(p.nEntries + 8 * nExp, 128) + 128;
-  p.maxTiles = ceilDiv(p.nEntries, MT) + nExp;
+  // Segments pad to multiples of 8 and at most min(nExp, entries) experts
+  // are used; 128 rows of slack past the last used row keep the GEMMs'
+  // unconditional MT-row scale reads inside the buffers.
+  const uint32_t used = std::min(nExp, p.nEntries);
+  p.rowsCap = roundUpTo(p.nEntries + 8 * used, 128) + 128;
+  p.maxTiles = ceilDiv(p.nEntries, MT) + used;
   p.rowOfOff = 16 + 3 * p.maxTiles;
   p.srcOff = p.rowOfOff + p.nEntries;
   p.size = p.srcOff + p.rowsCap;
@@ -421,6 +426,36 @@ void attnCombine(Operations &ops, TensorStore &store, const Tensor &part,
   } pc{T, nHeads, nSplit, outStride};
   run(ops, store, kAttnCombine, compiledQw4AttnCombine, "Qw4AttnCombine",
       {part}, out, {nHeads * 256, T, 1}, bytesOf(pc));
+}
+
+void mtpIn(Operations &ops, TensorStore &store, const Tensor &e,
+           const Tensor &h, const Tensor &enorm, const Tensor &hnorm,
+           const Tensor &out, uint32_t T, uint32_t hc, uint32_t D, float eps) {
+  struct {
+    uint32_t D, hc;
+    float eps;
+  } pc{D, hc, eps};
+  run(ops, store, kMtpIn, compiledQw4MtpIn, "Qw4MtpIn", {e, h, enorm, hnorm},
+      out, {hc * 256, T, 1}, bytesOf(pc));
+}
+
+void copy(Operations &ops, TensorStore &store, const Tensor &src,
+          const Tensor &dst, uint32_t n, uint32_t srcOff, uint32_t dstOff,
+          const Tensor &sel, uint32_t rowStride) {
+  struct {
+    uint32_t n, srcOff, dstOff, rowStride, useSel;
+  } pc{n, srcOff, dstOff, rowStride, sel ? 1u : 0u};
+  run(ops, store, kCopy, compiledQw4Copy, "Qw4Copy", {src, sel ? sel : src},
+      dst, {roundUpTo(n, 256), 1, 1}, bytesOf(pc));
+}
+
+void argmaxRows(Operations &ops, TensorStore &store, const Tensor &x,
+                const Tensor &out, uint32_t rows, uint32_t n, uint32_t ld) {
+  struct {
+    uint32_t n, ld;
+  } pc{n, ld};
+  run(ops, store, kArgmaxRows, compiledQw4ArgmaxRows, "Qw4ArgmaxRows", {x},
+      out, {rows * 1024, 1, 1}, bytesOf(pc));
 }
 
 } // namespace qw4

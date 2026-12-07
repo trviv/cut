@@ -3,8 +3,8 @@
 // QSA indexer key pooling (qwen4exp): every block b of 4 consecutive
 // positions that completes within this call's tokens [P0, P0 + T) (P0 =
 // pos[0]) gets pooled[b] = rope(rmsnorm(mean of its 4 raw keys) * w, 4b), in
-// fp16. Raw keys of positions < P0 come from the carry rows (slot pos % 4),
-// the rest from krow [T, ldk]. Rope: NeoX pairs (j, j + ropeDims/2) of the
+// fp16. Raw keys of positions < P0 come from the carry rows,
+// the rest from krow [T, ldk] (carry: ring of 8 rows, slot pos % 8). Rope: NeoX pairs (j, j + ropeDims/2) of the
 // 128-dim key, angle = 4b * base^(-2j / ropeDims). One 128-thread block per
 // candidate (blockIdx.x counts blocks from P0 / 4; ones not completing exit).
 #include "ComputeOpsShared.h"
@@ -34,7 +34,7 @@ extern "C" __global__ void __launch_bounds__(128) cut_main(const float* __restri
     #pragma unroll
     for (uint k = 0; k < 4u; ++k) {
         const uint p = 4u * b + k;
-        m += p >= P0 ? krow[(size_t)(p - P0) * pc.ldk + i] : carry[(p & 3u) * 128u + i];
+        m += p >= P0 ? krow[(size_t)(p - P0) * pc.ldk + i] : carry[(p & 7u) * 128u + i];
     }
     m *= 0.25f;
     float ss = m * m;

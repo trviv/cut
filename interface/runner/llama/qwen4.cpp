@@ -287,7 +287,15 @@ void LlamaModel::loadQwen4(const GGUFReader &reader) {
   // ~2.6 GB), the QSA KV cache + pooled keys for max_seq_len positions, and
   // a reserve for prefill activations / scratch / the CUDA context. Layers
   // whose experts do not fit move to host memory, last layers first.
-  // CUT_QW4_HOST_EXPERT_LAYERS=<n> overrides the count.
+  // CUT_QW4_HOST_EXPERT_LAYERS=<n> overrides the count. The MTP head, when
+  // loaded, stays in VRAM (it runs for every drafted token).
+  if (const char *e = std::getenv("CUT_QW4_MTP"))
+    S.mtp.nDraft = static_cast<uint32_t>(std::atoi(e));
+  if (S.mtp.nDraft &&
+      metaU32(meta, pre + "nextn_predict_layers", 0) == 0)
+    throw std::runtime_error("qwen4exp: CUT_QW4_MTP needs a file with an MTP head");
+  if (S.mtp.nDraft > 7)
+    throw std::runtime_error("qwen4exp: CUT_QW4_MTP drafts at most 7 tokens");
   const uint32_t nTotE = S.nExp + 1;
   auto q4nkBytes = [](uint64_t N, uint64_t K) {
     return N * (K / 2) + N * ((2 * K / 32 + 3) / 4 * 4) + N * ((2 * K / 256 + 3) / 4 * 4) * 2;
@@ -295,9 +303,10 @@ void LlamaModel::loadQwen4(const GGUFReader &reader) {
   auto q6nkBytes = [](uint64_t N, uint64_t K) {
     return N * (K / 2) + N * (K / 4) + N * ((K / 16 + 3) / 4 * 4) + N * ((K / 256 + 3) / 4 * 4) * 2;
   };
-  std::vector<uint64_t> expertBytes(config_.n_layers);
+  const uint32_t nPlan = config_.n_layers + (S.mtp.nDraft ? 1 : 0);
+  std::vector<uint64_t> expertBytes(nPlan);
   uint64_t expertTotal = 0;
-  for (uint32_t i = 0; i < config_.n_layers; ++i) {
+  for (uint32_t i = 0; i < nPlan; ++i) {
     const auto &di = reader.get_tensor_info("blk." + std::to_string(i) + ".ffn_down_exps.weight");
     expertBytes[i] = 2 * q4nkBytes(uint64_t(nTotE) * S.ffExp, D) +
                      (di.type == GGMLType::Q6_K ? q6nkBytes(uint64_t(nTotE) * D, S.ffExp)
@@ -305,7 +314,7 @@ void LlamaModel::loadQwen4(const GGUFReader &reader) {
     expertTotal += expertBytes[i];
   }
   uint32_t nAttn = 0;
-  for (uint32_t i = 0; i < config_.n_layers; ++i)
+  for (uint32_t i = 0; i < nPlan; ++i)
     nAttn += reader.has_tensor("blk." + std::to_string(i) + ".attn_q.weight");
   // Per position and attention layer: K and V values + fp16 scale per 32,
   // and a pooled fp16 indexer key per kpool positions.
@@ -319,7 +328,10 @@ void LlamaModel::loadQwen4(const GGUFReader &reader) {
   const uint64_t scoreScratch =
       std::min<uint64_t>(uint64_t(256) << 20,
                          uint64_t(2048) * (config_.max_seq_len / S.kpool) * 4);
-  const uint64_t otherBytes = uint64_t(2600) << 20;
+  // The MTP head adds its non-expert weights and the buffers its recorded
+  // draft / verify / replay command buffers keep (one layer more than
+  // without it did not fit at 128K-256K on a 24 GB card; ~0.6 GB).
+  const uint64_t otherBytes = (uint64_t(2600) + (S.mtp.nDraft ? 600 : 0)) << 20;
   const uint64_t reserve = (uint64_t(1450) << 20) + scoreScratch;
   const uint64_t vram = runtime_->deviceTotalMemoryBytes(dev);
   std::vector<uint8_t> hostExperts(config_.n_layers, 0);
@@ -329,7 +341,7 @@ void LlamaModel::loadQwen4(const GGUFReader &reader) {
       nHost = std::min<uint32_t>(config_.n_layers, std::atoi(e));
     } else {
       uint64_t need = expertTotal + otherBytes + kvTotal + reserve;
-      for (uint32_t i = config_.n_layers; i-- > 0 && need > vram;) {
+      for (uint32_t i = config_.n_layers; i-- > 0 && need > vram;) {  // trunk only
         need -= expertBytes[i];
         ++nHost;
       }
@@ -342,13 +354,17 @@ void LlamaModel::loadQwen4(const GGUFReader &reader) {
               << " layer(s) in host memory\n";
   }
 
-  layers_.resize(config_.n_layers);
-  S.layers.resize(config_.n_layers);
-  kv_caches_.resize(config_.n_layers);
-  rec_states_.resize(config_.n_layers);
+  // The MTP head (layer n_layers) is loaded for speculative decoding only.
+  const uint32_t nLoad = config_.n_layers + (S.mtp.nDraft ? 1 : 0);
+  layers_.resize(nLoad);
+  S.layers.resize(nLoad);
+  kv_caches_.resize(nLoad);
+  rec_states_.resize(nLoad);
+  layerDevice_.resize(nLoad, dev);
+  hostExperts.resize(nLoad, 0);
   const uint32_t nTot = S.nExp + 1;
   const auto t0 = std::chrono::steady_clock::now();
-  for (uint32_t i = 0; i < config_.n_layers; ++i) {
+  for (uint32_t i = 0; i < nLoad; ++i) {
     const std::string blk = "blk." + std::to_string(i) + ".";
     auto &L = S.layers[i];
     std::cout << "  Loading layer " << i << "...\r" << std::flush;
@@ -438,7 +454,7 @@ void LlamaModel::loadQwen4(const GGUFReader &reader) {
       L.pooled = runtime_->createTensorEmpty(
           {std::max(1u, config_.max_seq_len / S.kpool), S.idxDim},
           cut::DataType::Float16, false, dev);
-      L.carry = runtime_->createTensorEmpty({S.kpool, S.idxDim},
+      L.carry = runtime_->createTensorEmpty({2 * S.kpool, S.idxDim},
                                             cut::DataType::Float32, false, dev);
     } else {
       const uint32_t convDim = config_.ssm_conv_dim();
@@ -455,6 +471,44 @@ void LlamaModel::loadQwen4(const GGUFReader &reader) {
             << std::chrono::duration<double>(std::chrono::steady_clock::now() - t0)
                    .count()
             << " s\n";
+
+  if (S.mtp.nDraft) {
+    auto &M = S.mtp;
+    M.layer = config_.n_layers;
+    const std::string blk = "blk." + std::to_string(M.layer) + ".nextn.";
+    M.ehProj = uploadNK(reader, blk + "eh_proj.weight", dev);
+    M.enorm = scaledVector(blk + "enorm.weight", 1.0f);
+    M.hnorm = scaledVector(blk + "hnorm.weight", 1.0f);
+    M.headNorm = scaledVector(blk + "hc_head_norm.weight", invHc);
+    M.headDown = uploadNK(reader, blk + "hc_head_down.weight", dev);
+    M.headUp = uploadNK(reader, blk + "hc_head_up.weight", dev);
+    const uint32_t T = M.nDraft + 1;
+    M.pendingH = runtime_->createTensorEmpty({HD}, cut::DataType::Float32, false, dev);
+    M.mtpH = runtime_->createTensorEmpty({HD}, cut::DataType::Float32, false, dev);
+    M.draftTok = runtime_->createTensorMapped({1}, cut::DataType::UInt32, nullptr, dev);
+    M.draftPos = runtime_->createTensorMapped({1}, cut::DataType::UInt32, nullptr, dev);
+    M.draftArg = runtime_->createTensorEmpty({4}, cut::DataType::UInt32, false, dev);
+    M.verTok = runtime_->createTensorMapped({T}, cut::DataType::UInt32, nullptr, dev);
+    M.verPos = runtime_->createTensorMapped({T}, cut::DataType::UInt32, nullptr, dev);
+    M.verPle = runtime_->createTensorMapped({T, D}, cut::DataType::Float32, nullptr, dev);
+    M.verArg = runtime_->createTensorEmpty({T}, cut::DataType::UInt32, false, dev);
+    M.sel = runtime_->createTensorMapped({1}, cut::DataType::UInt32, nullptr, dev);
+    const uint32_t convDim = config_.ssm_conv_dim();
+    const uint32_t nV = config_.ssm_n_v_heads, hd = config_.ssm_head_dim;
+    M.ssmSnap.resize(config_.n_layers);
+    M.convSnap.resize(config_.n_layers);
+    for (uint32_t l = 0; l < config_.n_layers; ++l) {
+      if (!layers_[l].recurrent)
+        continue;
+      M.ssmSnap[l] = runtime_->createTensorEmpty({nV, hd, hd}, cut::DataType::Float32, false, dev);
+      M.convSnap[l] = runtime_->createTensorEmpty({3, convDim}, cut::DataType::Float32, false, dev);
+    }
+    if (S.pleLayer != ~0u)
+      M.pleSnap = runtime_->createTensorEmpty({S.pleHist(), HD}, cut::DataType::Float32, false, dev);
+    S.capFused.resize(config_.n_layers);
+    std::cout << "qwen4exp: MTP speculative decoding, " << M.nDraft
+              << " draft token(s) per step\n";
+  }
 
   // Final mixer and LM head.
   S.headNorm = scaledVector("output_hc_norm.weight", invHc);
@@ -556,6 +610,10 @@ void LlamaModel::resetQwen4State() {
                            static_cast<size_t>(nV) * hd * hd * sizeof(float), 0,
                            0, dev);
   }
+  if (S.mtp.pendingH)
+    runtime_->copyToTensor(S.mtp.pendingH, zeros.data(),
+                           static_cast<size_t>(S.hc) * config_.dim * sizeof(float),
+                           0, 0, dev);
   if (S.pleState)
     runtime_->copyToTensor(S.pleState, zeros.data(),
                            static_cast<size_t>(S.pleHist()) * S.hc *
@@ -636,7 +694,7 @@ cut::ComputeHandle LlamaModel::qwen4HcMix(const cut::ComputeHandle &xn,
 cut::ComputeHandle LlamaModel::qwen4Mixer(uint32_t l, const cut::ComputeHandle &x,
                                           uint32_t T,
                                           const cut::ComputeHandle &posBuf,
-                                          bool decode) {
+                                          int mode) {
   const auto &layer = layers_[l];
   const size_t dev = layerDevice_[l];
   auto &ops = opsAt(dev);
@@ -644,6 +702,8 @@ cut::ComputeHandle LlamaModel::qwen4Mixer(uint32_t l, const cut::ComputeHandle &
   auto fused = projFused(dev, x, xq, layer);
   const uint32_t projStride = roundUp4(layer.fusedRows);
   ops.barrier();
+  if (q4_->capture && layer.recurrent)
+    q4_->capFused[l] = fused;
 
   cut::ComputeHandle out;
   if (layer.recurrent) {
@@ -659,7 +719,7 @@ cut::ComputeHandle LlamaModel::qwen4Mixer(uint32_t l, const cut::ComputeHandle &
                             convDim + valueDim, convDim + valueDim + nV,
                             config_.norm_eps, {}, /*sigmoidGate=*/true);
   } else {
-    out = qwen4Attention(l, x, xq, fused, T, posBuf, decode);
+    out = qwen4Attention(l, x, xq, fused, T, posBuf, mode);
   }
   ops.barrier();
   QuantizedActs oq;
@@ -672,7 +732,7 @@ cut::ComputeHandle LlamaModel::qwen4Attention(uint32_t l,
                                               const cut::ComputeHandle &fused,
                                               uint32_t T,
                                               const cut::ComputeHandle &posBuf,
-                                              bool decode) {
+                                              int mode) {
   auto &S = *q4_;
   auto &L = S.layers[l];
   const auto &layer = layers_[l];
@@ -683,6 +743,11 @@ cut::ComputeHandle LlamaModel::qwen4Attention(uint32_t l,
   const uint32_t kvdim = config_.kv_dim, nKv = config_.n_kv_heads;
   const uint32_t projStride = roundUp4(layer.fusedRows);
   const float eps = config_.norm_eps;
+  // kQ4Decode reads its position from the runtime params; the recorded modes
+  // (decode, batch) size the indexer for the whole cache, prefill for the
+  // chunk's end.
+  const bool decode = mode == kQ4Decode;
+  const bool recorded = mode != kQ4Prefill;
   const cut::ComputeHandle pos = decode ? runtimeParamsBuffers_[dev] : posBuf;
 
   // QK-norm in place, then K (roped) and V into the quantized cache.
@@ -711,8 +776,9 @@ cut::ComputeHandle LlamaModel::qwen4Attention(uint32_t l,
   static const bool kDense = std::getenv("CUT_QW4_DENSE") != nullptr;
   const uint32_t K = kDense ? 0xFFFFFFFFu : S.topBlocks;
   auto sel = store.createTensorEmpty({T, kDense ? 4u : K}, cut::DataType::UInt32);
-  const uint32_t nBlocks = (decode ? config_.max_seq_len : S.chunkEnd) / S.kpool;
-  if (!kDense && (decode || nBlocks > K)) {
+  const uint32_t nBlocks =
+      (recorded ? config_.max_seq_len : S.chunkEnd) / S.kpool;
+  if (!kDense && (recorded || nBlocks > K)) {
     auto qraw = proj(dev, x, xq, L.idxQ);
     auto qh = store.createTensorEmpty({T, S.idxHeads * S.idxDim},
                                       cut::DataType::Float16);
@@ -745,12 +811,14 @@ cut::ComputeHandle LlamaModel::qwen4Attention(uint32_t l,
   // Attention over the selected blocks + tail, then the output gate.
   const float scale = 1.0f / std::sqrt(static_cast<float>(config_.head_dim));
   cut::ComputeHandle out;
-  if (decode) {
+  if (recorded) {
+    // Few queries: split their keys across blocks, then combine.
     static const uint32_t kSplit = [] {
       const char *e = std::getenv("CUT_QW4_ATTN_SPLIT");
       return e ? static_cast<uint32_t>(std::atoi(e)) : 16u;
     }();
-    out = attnOutBuffers_[dev];
+    out = decode ? attnOutBuffers_[dev]
+                 : store.createTensorEmpty({T, qdim}, cut::DataType::Float32);
     auto part = store.createTensorEmpty({kSplit * T * config_.n_heads, 260},
                                         cut::DataType::Float32);
     cut::qw4::sparseAttn(ops, store, fused, pos, L.kv, sel, part, T, nKv,
@@ -847,7 +915,8 @@ cut::ComputeHandle LlamaModel::qwen4Forward(uint32_t T,
                                             const cut::ComputeHandle &embed,
                                             const cut::ComputeHandle &pleEmb,
                                             const cut::ComputeHandle &posBuf,
-                                            bool decode) {
+                                            int mode, bool allLogits,
+                                            cut::ComputeHandle *resOut) {
   auto &S = *q4_;
   const size_t dev = firstDevice_;
   auto &ops = opsAt(dev);
@@ -881,6 +950,8 @@ cut::ComputeHandle LlamaModel::qwen4Forward(uint32_t T,
                         T, HD, S.pleConvK, S.pleNgram, S.pleHist(), HD, HD);
       ops.barrier();
       cut::qw4::convHist(ops, store, normed, S.pleState, T, HD, S.pleHist(), HD);
+      if (S.capture)
+        S.capNormed = normed;
       cut::qw4::hcNorm(ops, store, res, L.hcAttnNorm, xn, res, res, T, HC, D, HD,
                        HD, D, 0, 0, false, true, eps);
     } else {
@@ -891,11 +962,11 @@ cut::ComputeHandle LlamaModel::qwen4Forward(uint32_t T,
 
     cut::ComputeHandle li;
     auto m = qwen4HcMix(xn, L.hcAttnDown, L.hcAttnUp, T, li);
-    auto mix = qwen4Mixer(l, m, T, posBuf, decode);
+    auto mix = qwen4Mixer(l, m, T, posBuf, mode);
     const uint32_t liStride =
         roundUp4(store.getTensor(li).getShape().back());
     ops.barrier();
-    if (!decode && pipelined()) {
+    if (mode == kQ4Prefill && pipelined()) {
       ops.flush();
       runtime_->submitPipelined(dev);
     }
@@ -909,7 +980,7 @@ cut::ComputeHandle LlamaModel::qwen4Forward(uint32_t T,
     pendLi = li2;
     pendLiStride = roundUp4(store.getTensor(li2).getShape().back());
     ops.barrier();
-    if (!decode && pipelined()) {
+    if (mode == kQ4Prefill && pipelined()) {
       ops.flush();
       runtime_->submitPipelined(dev);
     }
@@ -920,15 +991,18 @@ cut::ComputeHandle LlamaModel::qwen4Forward(uint32_t T,
   cut::qw4::hcNorm(ops, store, res, S.headNorm, xnh, pendOut, pendLi, T, HC, D,
                    HD, HD, D, pendLiStride, S.lowRank, true, true, eps);
   ops.barrier();
+  // The final residual (h for the MTP head).
+  if (resOut)
+    *resOut = res;
   cut::ComputeHandle last = xnh;
-  if (T > 1) {
+  if (T > 1 && !allLogits) {
     last = store.createTensorView(
         xnh, static_cast<size_t>(T - 1) * HD * sizeof(float), {1, HD},
         cut::DataType::Float32);
     ops.barrier();
   }
   cut::ComputeHandle lih;
-  auto mh = qwen4HcMix(last, S.headDown, S.headUp, 1, lih);
+  auto mh = qwen4HcMix(last, S.headDown, S.headUp, allLogits ? T : 1, lih);
   QuantizedActs hq;
   return proj(dev, mh, hq, output_weight_);
 }
@@ -962,7 +1036,15 @@ int LlamaModel::prefillQwen4Chunk(const std::vector<int> &tokens,
 
   q4_->chunkEnd = posOffset + T;
   auto embed = embedTokens(tokenBuf);
-  auto logits = qwen4Forward(T, embed, pleEmb, posBuf, false);
+  cut::ComputeHandle res;
+  auto logits = qwen4Forward(T, embed, pleEmb, posBuf, kQ4Prefill, false,
+                             q4_->mtp.nDraft ? &res : nullptr);
+  if (q4_->mtp.nDraft) {
+    // Fill the MTP head's cache for this chunk; keep the last residual.
+    qwen4MtpCatchUp(T, tokenBuf, res, posBuf, kQ4Prefill);
+    cut::qw4::copy(ops, runtime_->store(dev), res, q4_->mtp.pendingH,
+                   q4_->hc * config_.dim, (T - 1) * q4_->hc * config_.dim);
+  }
   static const bool kProgress = std::getenv("CUT_PREFILL_PROGRESS") != nullptr;
   if (!lastChunk) {
     runtime_->flushPendingCommands(dev);
@@ -1021,13 +1103,288 @@ cut::ComputeHandle LlamaModel::forwardQwen4(int token_id, int pos) {
   cachedDecodeCBs_.clear();
   segmentDecodeOut_.clear();
   auto embed = embedTokens(tokenIdBuffer_, hiddenBuffers_[dev]);
-  auto logits = qwen4Forward(1, embed, q4_->pleDecodeBuf, {}, true);
+  auto logits = qwen4Forward(1, embed, q4_->pleDecodeBuf, {}, kQ4Decode);
   logitsOutput_ = logits;
   auto penalized = ops.repetitionPenalty(logitsOutput_, penaltyFactorsBuffer_);
   argmaxResultBuffer_ = ops.reduce(cut::ReduceArgmax, penalized);
   cachedDecodeCBs_.push_back(runtime_->submitReusable(dev));
   decodeCBCached_ = static_cast<bool>(cachedDecodeCBs_.back());
   return argmaxResultBuffer_;
+}
+
+
+// ============================================================================
+// MTP speculative decoding (CUT_QW4_MTP=<draft tokens>)
+// ============================================================================
+//
+// The MTP head (layer n_layers) predicts the token after next: its entry at
+// position p pairs the trunk's final residual of position p - 1 with token p.
+// Prefill runs it over every prompt chunk (the "catch-up", which fills its KV
+// cache). Each decode step then drafts n tokens with it (the head feeding its
+// own residual forward), verifies [last token, drafts] in one trunk pass, keeps
+// the matching prefix plus the trunk's next token, and catches the head up on
+// the verified batch. Rejected tokens are undone: attention KV and pooled
+// indexer keys are position-indexed and get overwritten; the Gated DeltaNet
+// and PLE conv states are restored from a snapshot taken before the verify and
+// replayed over the accepted tokens from the captured projections. Every step
+// is a reusable command buffer recorded on its first run (positions and
+// tokens live in mapped buffers).
+
+cut::ComputeHandle LlamaModel::qwen4MtpForward(uint32_t T,
+                                               const cut::ComputeHandle &tokens,
+                                               const cut::ComputeHandle &h,
+                                               const cut::ComputeHandle &posBuf,
+                                               int mode, bool head,
+                                               cut::ComputeHandle *resOut) {
+  auto &S = *q4_;
+  auto &M = S.mtp;
+  const uint32_t l = M.layer;
+  auto &L = S.layers[l];
+  const size_t dev = firstDevice_;
+  auto &ops = opsAt(dev);
+  auto &store = runtime_->store(dev);
+  const uint32_t D = config_.dim, HC = S.hc, HD = HC * D;
+  const float eps = config_.norm_eps;
+
+  auto embed = embedTokens(tokens);
+  auto x = store.createTensorEmpty({T * HC, 2 * D}, cut::DataType::Float32);
+  ops.barrier();
+  cut::qw4::mtpIn(ops, store, embed, h, M.enorm, M.hnorm, x, T, HC, D, eps);
+  QuantizedActs xq0;
+  auto res = proj(dev, x, xq0, M.ehProj); // [T * hc, D] = [T, hc * D]
+  auto xn = store.createTensorEmpty({T, HD}, cut::DataType::Float32);
+  ops.barrier();
+  cut::qw4::hcNorm(ops, store, res, L.hcAttnNorm, xn, res, res, T, HC, D, HD, HD,
+                   D, 0, 0, false, true, eps);
+  ops.barrier();
+  cut::ComputeHandle li;
+  auto m = qwen4HcMix(xn, L.hcAttnDown, L.hcAttnUp, T, li);
+  auto mix = qwen4Mixer(l, m, T, posBuf, mode);
+  const uint32_t liStride = roundUp4(store.getTensor(li).getShape().back());
+  ops.barrier();
+  cut::qw4::hcNorm(ops, store, res, L.hcFfnNorm, xn, mix, li, T, HC, D, HD, HD, D,
+                   liStride, S.lowRank, true, true, eps);
+  ops.barrier();
+  cut::ComputeHandle li2;
+  auto m2 = qwen4HcMix(xn, L.hcFfnDown, L.hcFfnUp, T, li2);
+  auto ffn = qwen4Moe(l, m2, T);
+  const uint32_t li2Stride = roundUp4(store.getTensor(li2).getShape().back());
+  ops.barrier();
+  auto xnh = store.createTensorEmpty({T, HD}, cut::DataType::Float32);
+  cut::qw4::hcNorm(ops, store, res, M.headNorm, xnh, ffn, li2, T, HC, D, HD, HD,
+                   D, li2Stride, S.lowRank, true, head, eps);
+  ops.barrier();
+  if (resOut)
+    *resOut = res;
+  if (!head)
+    return {};
+  cut::ComputeHandle last = xnh;
+  if (T > 1) {
+    last = store.createTensorView(
+        xnh, static_cast<size_t>(T - 1) * HD * sizeof(float), {1, HD},
+        cut::DataType::Float32);
+    ops.barrier();
+  }
+  cut::ComputeHandle lih;
+  auto mh = qwen4HcMix(last, M.headDown, M.headUp, 1, lih);
+  QuantizedActs hq;
+  return proj(dev, mh, hq, output_weight_);
+}
+
+void LlamaModel::qwen4MtpCatchUp(uint32_t T, const cut::ComputeHandle &tokens,
+                                 const cut::ComputeHandle &res,
+                                 const cut::ComputeHandle &posBuf, int mode) {
+  auto &S = *q4_;
+  auto &M = S.mtp;
+  const size_t dev = firstDevice_;
+  auto &ops = opsAt(dev);
+  auto &store = runtime_->store(dev);
+  const uint32_t HD = S.hc * config_.dim;
+  // h for position p is the trunk residual of p - 1: the pending row, then
+  // this batch's rows shifted by one.
+  auto hShift = store.createTensorEmpty({T, HD}, cut::DataType::Float32);
+  ops.barrier();
+  cut::qw4::copy(ops, store, M.pendingH, hShift, HD);
+  if (T > 1)
+    cut::qw4::copy(ops, store, res, hShift, (T - 1) * HD, 0, HD);
+  ops.barrier();
+  qwen4MtpForward(T, tokens, hShift, posBuf, mode, false, nullptr);
+}
+
+void LlamaModel::decodeSpeculative(int first, int pos, int maxTokens,
+                                   std::vector<int> &out, SpecStats *stats) {
+  if (!config_.qwen4 || !q4_->mtp.nDraft)
+    throw std::runtime_error("decodeSpeculative: needs qwen4exp with CUT_QW4_MTP");
+  auto &S = *q4_;
+  auto &M = S.mtp;
+  const size_t dev = firstDevice_;
+  auto &ops = opsAt(dev);
+  auto &store = runtime_->store(dev);
+  const uint32_t n = M.nDraft, T = n + 1, D = config_.dim, HD = S.hc * D;
+  const uint32_t V = config_.vocab_size, ldV = roundUp4(V);
+  if (static_cast<uint32_t>(pos) + 2 * T + maxTokens > config_.max_seq_len)
+    throw std::runtime_error("decodeSpeculative: context too small");
+
+  // Each step is a reusable command buffer, recorded the first time it runs
+  // (recording executes it, so the inputs must already be in place).
+  uint32_t sync = 0;
+  auto exec = [&](cut::ComputeHandle &cb, const auto &record) {
+    if (cb) {
+      runtime_->resubmitAndWait(cb, dev);
+      return;
+    }
+    runtime_->flushPendingCommands(dev);
+    record();
+    cb = runtime_->submitReusable(dev);
+    runtime_->copyFromTensor(M.verArg, &sync, 4, 0, 0, dev); // wait
+  };
+  const uint32_t convDim = config_.ssm_conv_dim();
+  const uint32_t valueDim = config_.ssm_value_dim();
+  const uint32_t nV = config_.ssm_n_v_heads;
+  const uint32_t ssmN = nV * config_.ssm_head_dim * config_.ssm_head_dim;
+
+  // Seed: the first draft step reads the pending trunk residual.
+  auto recSeed = [&] { cut::qw4::copy(ops, store, M.pendingH, M.mtpH, HD); };
+  // Draft step: the MTP head on (token, position) with h = mtpH; its
+  // residual becomes the next step's h.
+  auto recDraft = [&] {
+    cut::ComputeHandle res;
+    auto logits = qwen4MtpForward(1, M.draftTok, M.mtpH, M.draftPos, kQ4Batch,
+                                  true, &res);
+    ops.barrier();
+    cut::qw4::argmaxRows(ops, store, logits, M.draftArg, 1, V, ldV);
+    cut::qw4::copy(ops, store, res, M.mtpH, HD);
+  };
+  // Verify: snapshot the recurrent states, run the trunk on the T tokens with
+  // logits for every row, take each row's argmax, catch the head up.
+  auto recVerify = [&] {
+    for (uint32_t l = 0; l < config_.n_layers; ++l) {
+      if (!layers_[l].recurrent)
+        continue;
+      cut::qw4::copy(ops, store, rec_states_[l].ssm, M.ssmSnap[l], ssmN);
+      cut::qw4::copy(ops, store, rec_states_[l].conv, M.convSnap[l], 3 * convDim);
+    }
+    if (M.pleSnap)
+      cut::qw4::copy(ops, store, S.pleState, M.pleSnap, S.pleHist() * HD);
+    ops.barrier();
+    auto embed = embedTokens(M.verTok);
+    S.capture = true;
+    cut::ComputeHandle res;
+    auto logits = qwen4Forward(T, embed, M.verPle, M.verPos, kQ4Batch,
+                               /*allLogits=*/true, &res);
+    S.capture = false;
+    M.verRes = res;
+    ops.barrier();
+    cut::qw4::argmaxRows(ops, store, logits, M.verArg, T, V, ldV);
+    qwen4MtpCatchUp(T, M.verTok, res, M.verPos, kQ4Batch);
+  };
+  // Rollback to mAcc accepted tokens: restore the snapshot and replay them.
+  auto recReplay = [&](uint32_t mAcc) {
+    for (uint32_t l = 0; l < config_.n_layers; ++l) {
+      const auto &layer = layers_[l];
+      if (!layer.recurrent)
+        continue;
+      auto &st = rec_states_[l];
+      cut::qw4::copy(ops, store, M.ssmSnap[l], st.ssm, ssmN);
+      cut::qw4::copy(ops, store, M.convSnap[l], st.conv, 3 * convDim);
+      ops.barrier();
+      const uint32_t projStride = roundUp4(layer.fusedRows);
+      auto conv = ops.ssmConv(S.capFused[l], layer.ssm_conv, st.conv, mAcc,
+                              projStride, 0);
+      ops.barrier();
+      ops.gatedDeltaNet(conv, S.capFused[l], layer.ssm_a, layer.ssm_dt,
+                        layer.ssm_norm, st.ssm, mAcc, config_.ssm_n_k_heads, nV,
+                        roundUp4(convDim), projStride, convDim,
+                        convDim + valueDim, convDim + valueDim + nV,
+                        config_.norm_eps, {}, /*sigmoidGate=*/true);
+    }
+    if (M.pleSnap) {
+      cut::qw4::copy(ops, store, M.pleSnap, S.pleState, S.pleHist() * HD);
+      ops.barrier();
+      cut::qw4::convHist(ops, store, S.capNormed, S.pleState, mAcc, HD,
+                         S.pleHist(), HD);
+    }
+  };
+  // Commit: the pending residual becomes verified row sel[0].
+  auto recCommit = [&] {
+    cut::qw4::copy(ops, store, M.verRes, M.pendingH, HD, 0, 0, M.sel, HD);
+  };
+  if (M.replayCB.size() != T)
+    M.replayCB.assign(T, {});
+
+  std::vector<uint32_t> d(n), tok(T), ps(T), arg(T);
+  std::vector<float> ple;
+  // CUT_QW4_SPEC_TIMING=1: per-phase wall time at the end.
+  static const bool kTiming = std::getenv("CUT_QW4_SPEC_TIMING") != nullptr;
+  using clk = std::chrono::steady_clock;
+  double tDraft = 0, tVerify = 0, tRoll = 0;
+  auto ms = [](clk::time_point a, clk::time_point b) {
+    return std::chrono::duration<double, std::milli>(b - a).count();
+  };
+  int y = first;
+  uint32_t P = static_cast<uint32_t>(pos);
+  while (static_cast<int>(out.size()) < maxTokens) {
+    const auto c0 = clk::now();
+    exec(M.seedCB, recSeed);
+    for (uint32_t i = 0; i < n; ++i) {
+      const uint32_t t = i ? d[i - 1] : static_cast<uint32_t>(y), p = P + i;
+      runtime_->copyToTensor(M.draftTok, &t, 4, 0, 0, dev);
+      runtime_->copyToTensor(M.draftPos, &p, 4, 0, 0, dev);
+      exec(M.draftCB, recDraft);
+      runtime_->copyFromTensor(M.draftArg, &d[i], 4, 0, 0, dev);
+    }
+    const auto c1 = clk::now();
+    tok[0] = static_cast<uint32_t>(y);
+    for (uint32_t i = 0; i < n; ++i)
+      tok[i + 1] = d[i];
+    for (uint32_t i = 0; i < T; ++i)
+      ps[i] = P + i;
+    const size_t histBase = S.history.size();
+    if (S.pleTable) {
+      qwen4PleRows(std::vector<int>(tok.begin(), tok.end()), ple);
+      runtime_->copyToTensor(M.verPle, ple.data(), ple.size() * 4, 0, 0, dev);
+    } else {
+      S.history.insert(S.history.end(), tok.begin(), tok.end());
+    }
+    runtime_->copyToTensor(M.verTok, tok.data(), T * 4, 0, 0, dev);
+    runtime_->copyToTensor(M.verPos, ps.data(), T * 4, 0, 0, dev);
+    exec(M.verifyCB, recVerify);
+    if (dispatchProfileEnabled() && stats && stats->steps == 4)
+      dumpDispatchProfile(*runtime_, "qwen4 verify");
+    runtime_->copyFromTensor(M.verArg, arg.data(), T * 4, 0, 0, dev);
+    const auto c2 = clk::now();
+    uint32_t j = 0;
+    while (j < n && arg[j] == d[j])
+      ++j;
+    if (j < n)
+      exec(M.replayCB[j + 1], [&] { recReplay(j + 1); });
+    runtime_->copyToTensor(M.sel, &j, 4, 0, 0, dev);
+    exec(M.commitCB, recCommit);
+    S.history.resize(histBase + j + 1);
+    const auto c3 = clk::now();
+    tDraft += ms(c0, c1);
+    tVerify += ms(c1, c2);
+    tRoll += ms(c2, c3);
+    for (uint32_t i = 0; i <= j; ++i)
+      out.push_back(static_cast<int>(tok[i]));
+    if (stats) {
+      stats->steps++;
+      stats->drafted += n;
+      stats->accepted += j;
+    }
+    y = static_cast<int>(arg[j]);
+    P += j + 1;
+  }
+  if (stats) {
+    stats->nextToken = y;
+    stats->nextPos = static_cast<int>(P);
+  }
+  if (kTiming && stats && stats->steps)
+    fprintf(stderr,
+            "[spec] per step: drafts %.2f ms, verify %.2f ms, rollback+commit "
+            "%.2f ms (%d steps)\n",
+            tDraft / stats->steps, tVerify / stats->steps, tRoll / stats->steps,
+            stats->steps);
 }
 
 } // namespace gguf

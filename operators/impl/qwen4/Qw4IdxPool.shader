@@ -29,7 +29,7 @@ void main(uint3 GTid : SV_GroupThreadID, uint3 Gid : SV_GroupID) {
     float m = 0.0;
     for (uint k = 0; k < 4u; ++k) {
         uint p = 4u * b + k;
-        m += p >= P0 ? krow[(p - P0) * pc.ldk + i] : carry[(p & 3u) * 128u + i];
+        m += p >= P0 ? krow[(p - P0) * pc.ldk + i] : carry[(p & 7u) * 128u + i];
     }
     m *= 0.25;
     red[i] = m * m;

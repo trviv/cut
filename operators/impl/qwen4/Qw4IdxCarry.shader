@@ -1,6 +1,6 @@
 #include "ComputeOpsShared.h"
 
-// Saves the raw indexer keys of the trailing incomplete block; see
+// Saves the raw indexer keys of the last 7 positions (slot pos % 8); see
 // Qw4IdxCarry.cu.
 
 struct PushConstants {
@@ -16,7 +16,7 @@ struct PushConstants {
 [numthreads(128, 1, 1)]
 void main(uint3 GTid : SV_GroupThreadID) {
     uint P0 = pos[0], P1 = P0 + pc.T;
-    uint start = max(P1 & ~3u, P0);
+    uint start = max(P1 >= 7u ? P1 - 7u : 0u, P0);
     for (uint p = start; p < P1; ++p)
-        carry[(p & 3u) * 128u + GTid.x] = krow[(p - P0) * pc.ldk + GTid.x];
+        carry[(p & 7u) * 128u + GTid.x] = krow[(p - P0) * pc.ldk + GTid.x];
 }

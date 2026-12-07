@@ -297,6 +297,23 @@ public:
   /// Add extra stop token IDs (in addition to eos_token_id_).
   void addStopToken(int token_id) { stopTokenIds_.push_back(token_id); }
 
+  /// Speculative decoding counters (decodeSpeculative).
+  struct SpecStats {
+    int steps = 0, drafted = 0, accepted = 0;
+    /// Where decoding continues (decodeStep(nextToken, nextPos) or another
+    /// decodeSpeculative call).
+    int nextToken = -1, nextPos = -1;
+  };
+
+  /// qwen4exp loaded with CUT_QW4_MTP=<n>: greedy speculative decoding with
+  /// the model's MTP head drafting n tokens per step. Starts from `first`,
+  /// the token at position `pos` (what prefill returned), and appends at
+  /// least maxTokens tokens (first included; the last step's accepted tokens
+  /// are all kept, so up to n more) to out; equal to greedy decodeStep()
+  /// output up to numerics.
+  void decodeSpeculative(int first, int pos, int maxTokens,
+                         std::vector<int> &out, SpecStats *stats = nullptr);
+
   /// Enable or disable per-dispatch GPU profiling.
   /// When enabled, each graph execution logs per-operation GPU timing.
   void setProfilingEnabled(bool enabled);
@@ -317,13 +334,24 @@ private:
   /// params buffer (recordable once); else positions from posBuf.
   cut::ComputeHandle qwen4Forward(uint32_t T, const cut::ComputeHandle &embed,
                                   const cut::ComputeHandle &pleEmb,
-                                  const cut::ComputeHandle &posBuf,
-                                  bool decode);
+                                  const cut::ComputeHandle &posBuf, int mode,
+                                  bool allLogits = false,
+                                  cut::ComputeHandle *resOut = nullptr);
+  /// The MTP head over T tokens with trunk residuals h [T, hc*dim]: returns
+  /// the last row's logits (when head) and its own residual in resOut.
+  cut::ComputeHandle qwen4MtpForward(uint32_t T, const cut::ComputeHandle &tokens,
+                                     const cut::ComputeHandle &h,
+                                     const cut::ComputeHandle &posBuf, int mode,
+                                     bool head, cut::ComputeHandle *resOut);
+  /// Runs the MTP head over a processed batch (fills its KV cache).
+  void qwen4MtpCatchUp(uint32_t T, const cut::ComputeHandle &tokens,
+                       const cut::ComputeHandle &res,
+                       const cut::ComputeHandle &posBuf, int mode);
   /// Token mixer of layer l (Gated DeltaNet or gated attention + output
   /// projection) over x [T, dim]; returns [T, dim].
   cut::ComputeHandle qwen4Mixer(uint32_t l, const cut::ComputeHandle &x,
                                 uint32_t T, const cut::ComputeHandle &posBuf,
-                                bool decode);
+                                int mode);
   /// QSA gated attention of layer l: from the fused [q | gate | k | v]
   /// projection (and the mixer input x for the indexer) to the gated
   /// attention output [T, n_heads * head_dim] (before the output projection).
@@ -332,7 +360,7 @@ private:
                                     QuantizedActs &xq,
                                     const cut::ComputeHandle &fused, uint32_t T,
                                     const cut::ComputeHandle &posBuf,
-                                    bool decode);
+                                    int mode);
   /// Routed + shared-expert MoE FFN of layer l over x [T, dim].
   cut::ComputeHandle qwen4Moe(uint32_t l, const cut::ComputeHandle &x,
                               uint32_t T);
