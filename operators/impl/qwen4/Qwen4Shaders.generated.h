@@ -32,6 +32,7 @@ std::optional<std::vector<uint32_t>> compiledQw4IdxScore(DataType input, DataTyp
 std::optional<std::vector<uint32_t>> compiledQw4IdxTopK(DataType input, DataType output);
 std::optional<std::vector<uint32_t>> compiledQw4SparseAttn4(DataType input, DataType output);
 std::optional<std::vector<uint32_t>> compiledQw4SparseAttn8(DataType input, DataType output);
+std::optional<std::vector<uint32_t>> compiledQw4SparseAttnMma(DataType input, DataType output);
 std::optional<std::vector<uint32_t>> compiledQw4AttnCombine(DataType input, DataType output);
 std::optional<std::vector<uint32_t>> compiledQw4MtpIn(DataType input, DataType output);
 std::optional<std::vector<uint32_t>> compiledQw4Copy(DataType input, DataType output);

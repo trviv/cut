@@ -827,9 +827,19 @@ cut::ComputeHandle LlamaModel::qwen4Attention(uint32_t l,
     cut::qw4::attnCombine(ops, store, part, out, T, config_.n_heads, kSplit,
                           qdim);
   } else {
+    // Prefill: tensor-core kernel for the q4 cache (CUT_QW4_ATTN_MMA=0: the
+    // scalar one).
+    static const bool kMma = [] {
+      const char *e = std::getenv("CUT_QW4_ATTN_MMA");
+      return !(e && std::atoi(e) == 0);
+    }();
     out = store.createTensorEmpty({T, qdim}, cut::DataType::Float32);
-    cut::qw4::sparseAttn(ops, store, fused, pos, L.kv, sel, out, T, nKv,
-                         projStride, roundUp4(qdim), K, 1, S.rope, scale);
+    if (kMma && L.kv.bits == 4 && !kDense)
+      cut::qw4::sparseAttnMma(ops, store, fused, pos, L.kv, sel, out, T, nKv,
+                              projStride, roundUp4(qdim), K, S.rope, scale);
+    else
+      cut::qw4::sparseAttn(ops, store, fused, pos, L.kv, sel, out, T, nKv,
+                           projStride, roundUp4(qdim), K, 1, S.rope, scale);
   }
   ops.barrier();
   ops.sigmoidGateMul(out, fused, T, qdim, roundUp4(qdim), projStride, qdim);

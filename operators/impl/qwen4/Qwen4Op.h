@@ -221,6 +221,14 @@ void sparseAttn(Operations &ops, TensorStore &store, const Tensor &qsrc,
                 const Tensor &out, uint32_t T, uint32_t nKv, uint32_t qStride,
                 uint32_t outStride, uint32_t K, uint32_t nSplit,
                 const Qw4Rope &rope, float scale);
+
+/// sparseAttn (nSplit == 1) on tensor cores; q4 KV cache only, outStride a
+/// multiple of 4.
+void sparseAttnMma(Operations &ops, TensorStore &store, const Tensor &qsrc,
+                   const Tensor &pos, const QuantKv &kv, const Tensor &sel,
+                   const Tensor &out, uint32_t T, uint32_t nKv,
+                   uint32_t qStride, uint32_t outStride, uint32_t K,
+                   const Qw4Rope &rope, float scale);
 void attnCombine(Operations &ops, TensorStore &store, const Tensor &part,
                  const Tensor &out, uint32_t T, uint32_t nHeads,
                  uint32_t nSplit, uint32_t outStride);

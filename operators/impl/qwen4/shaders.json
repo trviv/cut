@@ -347,6 +347,18 @@
       }
     },
     {
+      "name": "Qw4SparseAttnMma",
+      "description": "QSA prefill attention over the q4 KV cache on tensor cores (mma.sync m16n8k16, query heads as the n8 side)",
+      "dtype_slots": {
+        "combos": [
+          {
+            "input": "Float32",
+            "output": "Float32"
+          }
+        ]
+      }
+    },
+    {
       "name": "Qw4AttnCombine",
       "description": "Merge split-decode partials of Qw4SparseAttn",
       "dtype_slots": {

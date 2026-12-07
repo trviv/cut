@@ -53,6 +53,7 @@ enum Kernel : uint32_t {
   kMtpIn,
   kCopy,
   kArgmaxRows,
+  kSparseAttnMma,
 };
 
 void run(Operations &ops, TensorStore &store, uint32_t id,
@@ -415,6 +416,25 @@ void sparseAttn(Operations &ops, TensorStore &store, const Tensor &qsrc,
       b8 ? compiledQw4SparseAttn8 : compiledQw4SparseAttn4,
       b8 ? "Qw4SparseAttn8" : "Qw4SparseAttn4",
       {qsrc, pos, kv.kq, kv.ks, kv.vq, kv.vs, sel}, out, {nKv * 256, T, nSplit},
+      bytesOf(pc));
+}
+
+void sparseAttnMma(Operations &ops, TensorStore &store, const Tensor &qsrc,
+                   const Tensor &pos, const QuantKv &kv, const Tensor &sel,
+                   const Tensor &out, uint32_t T, uint32_t nKv,
+                   uint32_t qStride, uint32_t outStride, uint32_t K,
+                   const Qw4Rope &rope, float scale) {
+  if (kv.bits != 4)
+    throw std::runtime_error("qw4::sparseAttnMma: q4 KV cache only");
+  if (outStride % 4 != 0)
+    throw std::runtime_error("qw4::sparseAttnMma: rows must be float4-aligned");
+  struct {
+    uint32_t T, nKv, qStride, outStride, K, nSplit, ropeDims;
+    float log2Base, scale;
+    uint32_t selRowOff;
+  } pc{T, nKv, qStride, outStride, K, 1, rope.dims, rope.log2Base, scale, 0};
+  run(ops, store, kSparseAttnMma, compiledQw4SparseAttnMma, "Qw4SparseAttnMma",
+      {qsrc, pos, kv.kq, kv.ks, kv.vq, kv.vs, sel}, out, {nKv * 128, T, 1},
       bytesOf(pc));
 }
 
