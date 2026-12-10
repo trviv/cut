@@ -2,7 +2,9 @@
 
 #include <ComputeStructs.h>
 #include <CudaCommon.h>
+#include <CudaStructs.h>
 
+#include <array>
 #include <string>
 #include <vector>
 
@@ -89,6 +91,21 @@ public:
 private:
   /// Launches a single dispatch as a CUDA kernel (no-op if not yet translated).
   void launchDispatch(const ComputeDispatch &dispatch, uint32_t index);
+
+  /// Kernel parameters for a native kernel: binding i is parameter i.
+  /// @p storage holds the values @p params points at.
+  void buildNativeParams(const ComputeDispatch &dispatch,
+                         const CudaShaderStruct &shader,
+                         std::vector<uint8_t> &storage,
+                         std::vector<void *> &params);
+
+  /// Kernel parameters for a kernel looked up from SPIR-V: storage-buffer
+  /// pointers in binding order, then the push-constant block by value.
+  void buildSpirvParams(const ComputeDispatch &dispatch,
+                        const ShaderReflection &reflection,
+                        std::vector<CUdeviceptr> &bufferPtrs,
+                        std::array<uint8_t, 128> &pcData,
+                        std::vector<void *> &kernelParams);
 
   /// One timing-enabled event pair around a single kernel launch.
   struct CudaTimingSlot {

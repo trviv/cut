@@ -59,6 +59,30 @@ public:
   ComputeHandle
   createShaderModule(const std::vector<uint32_t> &spirvCode) override;
 
+  /// Loads a CUDA image compiled by the caller (CUBIN, PTX or fatbin, e.g.
+  /// from NVRTC) as a module. The handle is not dispatchable itself; create
+  /// kernels from it with createNativeKernel(). Throws if the driver rejects
+  /// the image (the JIT log is printed first).
+  ComputeHandle loadNativeModule(const void *image);
+
+  /// Creates a dispatchable kernel from entry point @p entryName of a module
+  /// returned by loadNativeModule(). Each dispatch launches blocks of
+  /// @p blockSize threads with @p dynamicSharedBytes of dynamic shared memory,
+  /// and a grid of (dispatch workgroup size / blockSize) blocks. Bindings map
+  /// to kernel parameters by index (see CudaShaderStruct::native).
+  ComputeHandle createNativeKernel(const ComputeHandle &module,
+                                   const std::string &entryName,
+                                   const ThreadSize &blockSize,
+                                   uint32_t dynamicSharedBytes = 0);
+
+  /// Byte size of each parameter of a native kernel, in declaration order.
+  /// Empty when the driver cannot report them (CUDA < 12.4).
+  const std::vector<size_t> &
+  nativeKernelParamSizes(const ComputeHandle &kernel) const;
+
+  /// Device address of a buffer or view (for buffers of device pointers).
+  CUdeviceptr bufferDeviceAddress(const ComputeHandle &buffer) const;
+
   /// Creates a buffer view referencing a sub-region of an existing buffer.
   ComputeHandle createBufferView(const ComputeHandle &parent,
                                  size_t byteOffset,

@@ -338,6 +338,28 @@ CudaCompute::createShaderModule(const std::vector<uint32_t> &spirvCode) {
   return containers_->shaderContainer.createShader(spirvCode);
 }
 
+ComputeHandle CudaCompute::loadNativeModule(const void *image) {
+  return containers_->shaderContainer.createNativeModule(image);
+}
+
+ComputeHandle CudaCompute::createNativeKernel(const ComputeHandle &module,
+                                              const std::string &entryName,
+                                              const ThreadSize &blockSize,
+                                              uint32_t dynamicSharedBytes) {
+  return containers_->shaderContainer.createNativeKernel(
+      module, entryName, blockSize, dynamicSharedBytes);
+}
+
+const std::vector<size_t> &
+CudaCompute::nativeKernelParamSizes(const ComputeHandle &kernel) const {
+  return containers_->shaderContainer.getShader(kernel).paramSizes;
+}
+
+CUdeviceptr
+CudaCompute::bufferDeviceAddress(const ComputeHandle &buffer) const {
+  return containers_->bufferContainer.getBuffer(buffer).boundPtr();
+}
+
 const ComputeBuffer &
 CudaCompute::getBuffer(const ComputeHandle &bufferHandle) const {
   static_assert(std::is_base_of<ComputeBuffer, CudaBufferStruct>::value,

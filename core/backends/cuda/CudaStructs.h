@@ -56,6 +56,18 @@ struct CudaShaderStruct {
   CUfunction function = nullptr;   ///< Entry-point kernel (may be null).
   std::string entryName = "main";  ///< Kernel entry-point symbol name.
   ShaderReflection reflection;     ///< Bindings / local size / push-constant size.
+
+  /// Native kernels (CudaCompute::createNativeKernel) come from a CUDA image
+  /// compiled by the caller rather than from SPIR-V. Their parameters are
+  /// bound by index in declaration order: binding i is parameter i, a buffer
+  /// handle passes its device address and data passes the bytes by value.
+  /// The launch block is reflection.tgSize.
+  bool native = false;
+  std::vector<size_t> paramSizes;  ///< Native: byte size of each parameter.
+  uint32_t dynamicSharedBytes = 0; ///< Native: dynamic shared memory per block.
+  /// Native kernels borrow the module of a loadNativeModule() record and hold
+  /// its handle so the module outlives them; only that record unloads it.
+  ComputeHandle moduleHandle;
 };
 
 } // namespace cut

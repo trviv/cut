@@ -411,8 +411,96 @@ CudaShaderContainer::createShader(const std::vector<uint32_t> &spirvCode) {
   return ComputeDataContainer::create(std::move(shaderStruct));
 }
 
+ComputeHandle CudaShaderContainer::createNativeModule(const void *image) {
+  CudaContextGuard guard(getContext());
+
+  char errorLog[8192] = {};
+  CUjit_option options[] = {CU_JIT_ERROR_LOG_BUFFER,
+                            CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES};
+  void *values[] = {errorLog,
+                    reinterpret_cast<void *>(uintptr_t{sizeof(errorLog)})};
+
+  CudaShaderStruct shaderStruct{};
+  const CUresult res =
+      cuModuleLoadDataEx(&shaderStruct.module, image, 2, options, values);
+  if (res != CUDA_SUCCESS) {
+    // logErr truncates its message, so print the JIT log separately.
+    if (errorLog[0] != '\0') {
+      logMsg("CUDA module JIT log:\n%s", errorLog);
+    }
+    logErr("cuModuleLoadDataEx failed: %s", cudaResultToString(res).c_str());
+  }
+  shaderStruct.entryName.clear();
+  return ComputeDataContainer::create(std::move(shaderStruct));
+}
+
+ComputeHandle
+CudaShaderContainer::createNativeKernel(const ComputeHandle &module,
+                                        const std::string &entryName,
+                                        const ThreadSize &blockSize,
+                                        uint32_t dynamicSharedBytes) {
+  // Copy what is needed: create() below may reallocate the record storage.
+  const CUmodule cuModule = get(module).module;
+  if (cuModule == nullptr) {
+    logErr("createNativeKernel: handle is not a loaded native module");
+  }
+
+  CudaContextGuard guard(getContext());
+
+  CudaShaderStruct shaderStruct{};
+  shaderStruct.native = true;
+  shaderStruct.moduleHandle = module;
+  shaderStruct.entryName = entryName;
+  shaderStruct.dynamicSharedBytes = dynamicSharedBytes;
+  shaderStruct.reflection.tgSize = {std::max(blockSize.x, 1u),
+                                    std::max(blockSize.y, 1u),
+                                    std::max(blockSize.z, 1u)};
+  shaderStruct.reflection.dtypeVecSize = 1;
+  shaderStruct.reflection.pushConstantSize = 0;
+
+  const CUresult res =
+      cuModuleGetFunction(&shaderStruct.function, cuModule, entryName.c_str());
+  if (res != CUDA_SUCCESS) {
+    logErr("Kernel %s not found in native module: %s", entryName.c_str(),
+           cudaResultToString(res).c_str());
+  }
+
+#if CUDA_VERSION >= 12040
+  for (size_t i = 0;; ++i) {
+    size_t offset = 0, size = 0;
+    if (cuFuncGetParamInfo(shaderStruct.function, i, &offset, &size) !=
+        CUDA_SUCCESS) {
+      break;
+    }
+    shaderStruct.paramSizes.push_back(size);
+  }
+#endif
+
+  // Above the default 48 KB a kernel has to opt in to dynamic shared memory.
+  // The limit belongs to the CUfunction, which all kernels created from the
+  // same entry point share, so only ever raise it.
+  int maxDynamic = 0;
+  cuFuncGetAttribute(&maxDynamic,
+                     CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                     shaderStruct.function);
+  if (dynamicSharedBytes > static_cast<uint32_t>(maxDynamic)) {
+    CU_CHECK(cuFuncSetAttribute(shaderStruct.function,
+                                CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                                static_cast<int>(dynamicSharedBytes)));
+  }
+
+  return ComputeDataContainer::create(std::move(shaderStruct));
+}
+
 void CudaShaderContainer::destroyAPIObject(const ComputeHandle &handle) {
   auto &shader = get(handle);
+  if (shader.native) {
+    // Borrowed from the module record, which unloads it. Dropping the module
+    // handle happens when the slot is reset, after this returns.
+    shader.module = nullptr;
+    shader.function = nullptr;
+    return;
+  }
   if (shader.module != nullptr) {
     CudaContextGuard guard(getContext());
     cuModuleUnload(shader.module);

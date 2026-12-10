@@ -140,6 +140,20 @@ public:
     return ComputeDataContainer::get(handle).reflection;
   }
 
+  /// Returns the whole kernel record for the given handle.
+  const CudaShaderStruct &getShader(const ComputeHandle &handle) const {
+    return ComputeDataContainer::get(handle);
+  }
+
+  /// Loads a caller-compiled CUDA image as a module record (no entry point).
+  ComputeHandle createNativeModule(const void *image);
+
+  /// Creates a native kernel record borrowing @p module's CUmodule.
+  ComputeHandle createNativeKernel(const ComputeHandle &module,
+                                   const std::string &entryName,
+                                   const ThreadSize &blockSize,
+                                   uint32_t dynamicSharedBytes);
+
 private:
   /// Unloads the CUDA module backing a shader handle.
   void destroyAPIObject(const ComputeHandle &handle) override;

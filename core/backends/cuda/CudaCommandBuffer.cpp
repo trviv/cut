@@ -172,15 +172,123 @@ void CudaCommandBuffer::launchDispatch(const ComputeDispatch &dispatch,
     return;
   }
 
-  const auto &reflection =
-      containers_.shaderContainer.getReflection(dispatch.shader());
+  const CudaShaderStruct &shader =
+      containers_.shaderContainer.getShader(dispatch.shader());
+  const auto &reflection = shader.reflection;
 
+  std::vector<void *> kernelParams;
+  // Storage behind kernelParams; both must outlive cuLaunchKernel.
+  std::vector<CUdeviceptr> bufferPtrs;
+  std::array<uint8_t, 128> pcData{};
+  std::vector<uint8_t> nativeArgs;
+
+  if (shader.native) {
+    buildNativeParams(dispatch, shader, nativeArgs, kernelParams);
+  } else {
+    buildSpirvParams(dispatch, reflection, bufferPtrs, pcData, kernelParams);
+  }
+
+  // Grid/block geometry mirrors the Vulkan dispatch sizing: the dispatch
+  // workgroup size carries the total thread count, scaled down by the
+  // dtype vector width and the kernel's local size.
+  const auto &wgSize = dispatch.workgroupSize();
+  const uint32_t vecSize = std::max(reflection.dtypeVecSize, 1u);
+  const uint32_t bx = std::max(reflection.tgSize.x, 1u);
+  const uint32_t by = std::max(reflection.tgSize.y, 1u);
+  const uint32_t bz = std::max(reflection.tgSize.z, 1u);
+
+  const uint32_t gx = ceilDiv(std::max(wgSize.x, 1u), vecSize * bx);
+  const uint32_t gy = ceilDiv(std::max(wgSize.y, 1u), by);
+  const uint32_t gz = ceilDiv(std::max(wgSize.z, 1u), bz);
+  const uint32_t sharedBytes = shader.dynamicSharedBytes;
+
+  if (isProfilingEnabled() && perDispatchTimingsEnabled()) {
+    CUevent start = events_.acquire(CU_EVENT_DEFAULT);
+    CUevent stop = events_.acquire(CU_EVENT_DEFAULT);
+    CU_CHECK(cuEventRecord(start, stream_));
+    CU_CHECK(cuLaunchKernel(function, gx, gy, gz, bx, by, bz, sharedBytes,
+                            stream_, kernelParams.data(), /*extra=*/nullptr));
+    CU_CHECK(cuEventRecord(stop, stream_));
+    timingSlots_.push_back({start, stop, dispatch.label()});
+  } else {
+    CU_CHECK(cuLaunchKernel(function, gx, gy, gz, bx, by, bz, sharedBytes,
+                            stream_, kernelParams.data(), /*extra=*/nullptr));
+  }
+  (void)index;
+}
+
+void CudaCommandBuffer::buildNativeParams(const ComputeDispatch &dispatch,
+                                          const CudaShaderStruct &shader,
+                                          std::vector<uint8_t> &storage,
+                                          std::vector<void *> &params) {
+  // Binding i is parameter i. Without the driver's parameter sizes (CUDA <
+  // 12.4) the bindings alone give the count and sizes.
+  size_t paramCount = shader.paramSizes.size();
+  if (paramCount == 0) {
+    for (const auto &binding : dispatch.bindings()) {
+      paramCount = std::max<size_t>(paramCount, binding.index() + 1);
+    }
+  }
+
+  std::vector<const ComputeBinding *> byParam(paramCount, nullptr);
+  for (const auto &binding : dispatch.bindings()) {
+    if (binding.index() >= paramCount) {
+      logErr("Native kernel %s has %zu parameters, binding %u is out of range",
+             shader.entryName.c_str(), paramCount, binding.index());
+    }
+    byParam[binding.index()] = &binding;
+  }
+
+  // Each value gets a 16-byte aligned, zero-filled slot of at least the
+  // declared parameter size, so a narrower value (a uint for a size_t, say)
+  // reads correctly on little-endian hosts.
+  std::vector<size_t> offsets(paramCount);
+  size_t total = 0;
+  for (size_t i = 0; i < paramCount; ++i) {
+    const ComputeBinding *binding = byParam[i];
+    if (binding == nullptr) {
+      logErr("Native kernel %s: parameter %zu is not bound",
+             shader.entryName.c_str(), i);
+    }
+    size_t size = binding->isHandle()   ? sizeof(CUdeviceptr)
+                  : binding->isScalar() ? sizeof(uint32_t)
+                                        : binding->getData().size();
+    if (i < shader.paramSizes.size()) {
+      size = std::max(size, shader.paramSizes[i]);
+    }
+    offsets[i] = total;
+    total += (size + 15) & ~size_t{15};
+  }
+
+  storage.assign(total, 0);
+  params.resize(paramCount);
+  for (size_t i = 0; i < paramCount; ++i) {
+    const ComputeBinding &binding = *byParam[i];
+    uint8_t *slot = storage.data() + offsets[i];
+    if (binding.isHandle()) {
+      const CUdeviceptr ptr =
+          containers_.bufferContainer.getBuffer(binding.getHandle()).boundPtr();
+      std::memcpy(slot, &ptr, sizeof(ptr));
+    } else if (binding.isScalar()) {
+      const uint32_t scalar = binding.getScalar<uint32_t>();
+      std::memcpy(slot, &scalar, sizeof(scalar));
+    } else {
+      const auto &data = binding.getData();
+      std::memcpy(slot, data.data(), data.size());
+    }
+    params[i] = slot;
+  }
+}
+
+void CudaCommandBuffer::buildSpirvParams(const ComputeDispatch &dispatch,
+                                         const ShaderReflection &reflection,
+                                         std::vector<CUdeviceptr> &bufferPtrs,
+                                         std::array<uint8_t, 128> &pcData,
+                                         std::vector<void *> &kernelParams) {
   // Launch ABI (matches the translated kernel signature):
   //   storage-buffer params first, in binding order, then a single
   //   push-constant struct passed by value.
-  std::vector<CUdeviceptr> bufferPtrs;
   bufferPtrs.reserve(dispatch.bindings().size());
-  std::array<uint8_t, 128> pcData{};
   uint32_t pcOffset = 0;
 
   for (const auto &binding : dispatch.bindings()) {
@@ -216,7 +324,6 @@ void CudaCommandBuffer::launchDispatch(const ComputeDispatch &dispatch,
   bufferPtrs.resize(numKernelBuffers, 0);
   const bool hasPushConstant = reflection.pushConstantSize > 0 || pcOffset != 0;
 
-  std::vector<void *> kernelParams;
   kernelParams.reserve(numKernelBuffers + 1);
   for (size_t i = 0; i < numKernelBuffers; ++i) {
     kernelParams.push_back(&bufferPtrs[i]);
@@ -224,35 +331,6 @@ void CudaCommandBuffer::launchDispatch(const ComputeDispatch &dispatch,
   if (hasPushConstant) {
     kernelParams.push_back(pcData.data());
   }
-
-  // Grid/block geometry mirrors the Vulkan dispatch sizing: the dispatch
-  // workgroup size carries the total thread count, scaled down by the
-  // dtype vector width and the kernel's local size.
-  const auto &wgSize = dispatch.workgroupSize();
-  const uint32_t vecSize = std::max(reflection.dtypeVecSize, 1u);
-  const uint32_t bx = std::max(reflection.tgSize.x, 1u);
-  const uint32_t by = std::max(reflection.tgSize.y, 1u);
-  const uint32_t bz = std::max(reflection.tgSize.z, 1u);
-
-  const uint32_t gx = ceilDiv(std::max(wgSize.x, 1u), vecSize * bx);
-  const uint32_t gy = ceilDiv(std::max(wgSize.y, 1u), by);
-  const uint32_t gz = ceilDiv(std::max(wgSize.z, 1u), bz);
-
-  if (isProfilingEnabled() && perDispatchTimingsEnabled()) {
-    CUevent start = events_.acquire(CU_EVENT_DEFAULT);
-    CUevent stop = events_.acquire(CU_EVENT_DEFAULT);
-    CU_CHECK(cuEventRecord(start, stream_));
-    CU_CHECK(cuLaunchKernel(function, gx, gy, gz, bx, by, bz,
-                            /*sharedMemBytes=*/0, stream_, kernelParams.data(),
-                            /*extra=*/nullptr));
-    CU_CHECK(cuEventRecord(stop, stream_));
-    timingSlots_.push_back({start, stop, dispatch.label()});
-  } else {
-    CU_CHECK(cuLaunchKernel(function, gx, gy, gz, bx, by, bz,
-                            /*sharedMemBytes=*/0, stream_, kernelParams.data(),
-                            /*extra=*/nullptr));
-  }
-  (void)index;
 }
 
 bool CudaCommandBuffer::eligibleForGraph() {
